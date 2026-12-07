@@ -9,7 +9,7 @@ use ratatui::{
 
 use crate::{ai, db, models::Post};
 
-use super::{Flow, FOCUS, THEME};
+use super::{FOCUS, Flow, THEME};
 
 pub struct GenerateApp {
     cfg: crate::models::Config,
@@ -60,7 +60,10 @@ impl GenerateApp {
         res
     }
 
-    fn event_loop(&mut self, term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> Result<()> {
         loop {
             super::toast_active(&mut self.toast);
             self.poll_ai_response();
@@ -110,7 +113,10 @@ impl GenerateApp {
                     if let Some(p) = post {
                         self.history.push(("assistant".into(), p.content.clone()));
                         self.draft_id = Some(p.id);
-                        super::toast_set(&mut self.toast, format!("rascunho #{0} carregado — peça ajustes à IA", p.id));
+                        super::toast_set(
+                            &mut self.toast,
+                            format!("rascunho #{0} carregado — peça ajustes à IA", p.id),
+                        );
                     }
                     self.picker = None;
                 }
@@ -147,7 +153,9 @@ impl GenerateApp {
                 self.exit_confirm = true;
             }
             KeyCode::Enter => self.send()?,
-            KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => self.save_draft()?,
+            KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.save_draft()?
+            }
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                 let posts = db::list_posts(&["draft", "scheduled"])?
                     .into_iter()
@@ -178,7 +186,10 @@ impl GenerateApp {
             return Ok(());
         }
         if !self.cfg.ai_ready() {
-            super::toast_set(&mut self.toast, "configure a IA em Configure (tab IA) antes de gerar");
+            super::toast_set(
+                &mut self.toast,
+                "configure a IA em Configure (tab IA) antes de gerar",
+            );
             return Ok(());
         }
         self.history.push(("user".into(), self.input.clone()));
@@ -187,7 +198,11 @@ impl GenerateApp {
         let cfg = self.cfg.clone();
         let rules = ai::editorial_rules(&self.profile);
         let facts = db::list_facts().unwrap_or_default();
-        let prefs: Vec<_> = facts.iter().filter(|f| f.is_preference()).cloned().collect();
+        let prefs: Vec<_> = facts
+            .iter()
+            .filter(|f| f.is_preference())
+            .cloned()
+            .collect();
         let mut posts = db::list_posts(&["posted"]).unwrap_or_default();
         posts.extend(db::list_posts(&["draft", "scheduled"]).unwrap_or_default());
         let dossier = ai::build_dossier(
@@ -211,7 +226,8 @@ impl GenerateApp {
                         ai::count_chars(first)
                     ));
                     let shorten = ai::shorten_request(first);
-                    let retry = super::block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
+                    let retry =
+                        super::block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
                     match retry {
                         Ok(second) if ai::fits_limit(&second) => res = Ok(second),
                         Ok(second) => {
@@ -222,7 +238,9 @@ impl GenerateApp {
                             res = Ok(first.clone());
                         }
                         Err(e) => {
-                            crate::log::error(&format!("regeneração do limite falhou: {e:#} — usando 1ª resposta"));
+                            crate::log::error(&format!(
+                                "regeneração do limite falhou: {e:#} — usando 1ª resposta"
+                            ));
                             res = Ok(first.clone());
                         }
                     }
@@ -282,7 +300,10 @@ impl GenerateApp {
             None => {
                 let id = db::insert_post(last)?;
                 self.draft_id = Some(id);
-                super::toast_set(&mut self.toast, format!("salvo como rascunho #{id} (veja em Post)"));
+                super::toast_set(
+                    &mut self.toast,
+                    format!("salvo como rascunho #{id} (veja em Post)"),
+                );
             }
         }
         self.saved_len = self.history.len();
@@ -292,22 +313,35 @@ impl GenerateApp {
     pub fn render(&mut self, f: &mut ratatui::Frame) -> Option<super::CursorPos> {
         let mut cursor = None;
         let area = f.area();
-        let chat = Rect { height: area.height.saturating_sub(6), ..area };
+        let chat = Rect {
+            height: area.height.saturating_sub(6),
+            ..area
+        };
         let profile_line = if self.profile.name.is_empty() {
-            "perfil não configurado — rode Configure antes (seus posts sairão genéricos)".to_string()
+            "perfil não configurado — rode Configure antes (seus posts sairão genéricos)"
+                .to_string()
         } else {
-            format!("{} · {} · tom: {}", self.profile.name, self.profile.role, self.profile.tone)
+            format!(
+                "{} · {} · tom: {}",
+                self.profile.name, self.profile.role, self.profile.tone
+            )
         };
         let block = Block::default().borders(Borders::ALL).title(format!(
             " Generate  {profile_line}  |  rascunho: {} ",
-            self.draft_id.map(|d| format!("#{d}")).unwrap_or_else(|| "—".into())
+            self.draft_id
+                .map(|d| format!("#{d}"))
+                .unwrap_or_else(|| "—".into())
         ));
         let inner = block.inner(chat);
         f.render_widget(block, chat);
 
         let mut lines: Vec<Line> = vec![];
         for (role, msg) in &self.history {
-            let color = if role == "user" { THEME } else { super::POSITIVE };
+            let color = if role == "user" {
+                THEME
+            } else {
+                super::POSITIVE
+            };
             lines.push(Line::from(""));
             lines.push(
                 Line::from(if role == "user" { "você" } else { "IA" })
@@ -321,31 +355,50 @@ impl GenerateApp {
         if self.busy {
             lines.push(Line::from(""));
             lines.push(
-                Line::from(format!("IA está escrevendo {}", super::spinner_char()))
-                    .style(Style::default().fg(super::POSITIVE).add_modifier(Modifier::BOLD)),
+                Line::from(format!("IA está escrevendo {}", super::spinner_char())).style(
+                    Style::default()
+                        .fg(super::POSITIVE)
+                        .add_modifier(Modifier::BOLD),
+                ),
             );
         }
         let visible = inner.height.max(1) as usize;
         let skip = lines.len().saturating_sub(visible);
         f.render_widget(
-            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()).wrap(Wrap { trim: false }),
+            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>())
+                .wrap(Wrap { trim: false }),
             inner,
         );
 
-        let bottom = Rect { y: chat.y + chat.height, height: 6, ..area };
+        let bottom = Rect {
+            y: chat.y + chat.height,
+            height: 6,
+            ..area
+        };
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(bottom);
         let status = if self.status.is_empty() {
-            super::help_line(&[("Enter", "enviar"), ("Ctrl+O", "abrir rascunho"), ("Ctrl+F", "salvar"), ("Esc", "voltar")])
+            super::help_line(&[
+                ("Enter", "enviar"),
+                ("Ctrl+O", "abrir rascunho"),
+                ("Ctrl+F", "salvar"),
+                ("Esc", "voltar"),
+            ])
         } else {
             self.status.clone()
         };
         f.render_widget(Paragraph::new(status), chunks[0]);
         let caret = if self.blink && !self.busy { "│" } else { "" };
-        let input_inner = Block::default().borders(Borders::ALL).title("fale com a IA (Enter envia)")
+        let input_inner = Block::default()
+            .borders(Borders::ALL)
+            .title("fale com a IA (Enter envia)")
             .inner(chunks[1]);
         f.render_widget(
             Paragraph::new(format!("{}{}", self.input, caret))
-                .block(Block::default().borders(Borders::ALL).title("fale com a IA (Enter envia)"))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("fale com a IA (Enter envia)"),
+                )
                 .wrap(Wrap { trim: false }),
             chunks[1],
         );
@@ -359,18 +412,33 @@ impl GenerateApp {
         }
 
         if let Some((posts, sel_state)) = &mut self.picker {
-            let modal = super::centered(area, area.width.saturating_sub(16), (posts.len() as u16 + 2).min(area.height.saturating_sub(6)));
+            let modal = super::centered(
+                area,
+                area.width.saturating_sub(16),
+                (posts.len() as u16 + 2).min(area.height.saturating_sub(6)),
+            );
             f.render_widget(Clear, modal);
             let items: Vec<ListItem> = posts
                 .iter()
                 .map(|p| {
-                    let first = p.content.lines().next().unwrap_or("").chars().take(48).collect::<String>();
+                    let first = p
+                        .content
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(48)
+                        .collect::<String>();
                     ListItem::new(Line::from(format!(" #{:4} [{}] {}", p.id, p.status, first)))
                 })
                 .collect();
             f.render_stateful_widget(
                 List::new(items)
-                    .block(Block::default().borders(Borders::ALL).title("abrir rascunho (Esc cancela)"))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title("abrir rascunho (Esc cancela)"),
+                    )
                     .highlight_style(Style::default().bg(THEME).fg(Color::Black)),
                 modal,
                 sel_state,
@@ -380,13 +448,20 @@ impl GenerateApp {
             let msg_1 = "Sair sem salvar o rascunho atual?";
             let msg_2 = "S: salvar rascunho   ·   N: sair sem salvar   ·   Esc: continuar aqui";
             let rect = super::centered(area, msg_2.chars().count() as u16 + 2, 4);
-            let block = Block::default().borders(Borders::ALL).style(Style::default().bg(FOCUS).fg(Color::Black));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(FOCUS).fg(Color::Black));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
             f.render_widget(
                 Paragraph::new(vec![
-                    Line::from(msg_1).style(Style::default().bg(FOCUS).fg(Color::Black).add_modifier(Modifier::BOLD)),
+                    Line::from(msg_1).style(
+                        Style::default()
+                            .bg(FOCUS)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Line::from(msg_2).style(Style::default().bg(FOCUS).fg(Color::Black)),
                 ]),
                 inner,
