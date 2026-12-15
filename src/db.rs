@@ -404,17 +404,32 @@ pub fn confirm_published(id: i64, token: &str, linkedin_id: &str) -> Result<()> 
     Ok(())
 }
 
-/// Intervalo mínimo desde o início da tentativa para permitir reconciliação
-/// manual. É apenas uma heurística adicional; a garantia contra tentativas
-/// antigas é o token de tentativa persistido.
+/// Checagem de melhor esforço imediatamente antes da chamada externa.
+/// Uma reconciliação ainda pode ocorrer logo depois desta leitura; isso reduz
+/// a janela de corrida, mas não substitui idempotência no serviço externo.
+pub fn publish_attempt_is_current(id: i64, token: &str) -> Result<bool> {
+    let conn = connect()?;
+    let current = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM posts
+              WHERE id = ?1 AND status = 'publishing' AND publish_attempt_token = ?2
+         )",
+        params![id, token],
+        |r| r.get(0),
+    )?;
+    Ok(current)
+}
+
+/// Intervalo mínimo antes de oferecer reconciliação manual. Não prova que a
+/// chamada externa terminou; o token só impede que uma tentativa obsoleta
+/// altere o estado local.
 const PUBLISH_STALE_AFTER_SECS: i64 = 120;
 
-/// Recupera o status anterior persistido de um post em `publishing`, validando
-/// que ele ainda é um estado publicável. Nunca inventa um valor quando ausente.
-fn publishing_previous_status(
+/// Lê os metadados de recuperação sem inferir valores ausentes.
+fn publishing_recovery_metadata(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
-) -> Result<(PostStatus, Option<String>)> {
+) -> Result<(Option<PostStatus>, Option<String>)> {
     let (previous, attempt_at) = match tx.query_row(
         "SELECT publish_previous_status, publish_attempt_at
            FROM posts WHERE id = ?1 AND status = 'publishing'",
@@ -430,10 +445,7 @@ fn publishing_previous_status(
     let previous = previous
         .as_deref()
         .and_then(PostStatus::parse)
-        .filter(|s| s.is_open())
-        .ok_or_else(|| {
-            anyhow::anyhow!("post #{id} não tem status anterior válido para liberar a reserva")
-        })?;
+        .filter(|s| s.is_open());
     Ok((previous, attempt_at))
 }
 
@@ -479,21 +491,39 @@ pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
     Ok(previous)
 }
 
-/// Reconciliação manual de uma reserva abandonada. Só libera tentativas mais
-/// antigas que `PUBLISH_STALE_AFTER_SECS`. Limpa o token para que uma tentativa
-/// antiga, ainda que conclua, não consiga confirmar/liberar uma reserva nova.
+/// Reconciliação manual de uma reserva abandonada. Requer verificação externa
+/// pelo operador. O limite de idade é heurístico: uma instância suspensa pode
+/// retomar depois e publicar, embora não consiga alterar o estado local.
 pub fn reconcile_publish(id: i64) -> Result<PostStatus> {
+    reconcile_publish_with_fallback(id, None)
+}
+
+/// Recuperação manual de uma reserva legada ambígua. `fallback` é a decisão
+/// explícita do operador quando o estado ou o instante anterior não foi salvo.
+pub fn reconcile_publish_as(id: i64, fallback: PostStatus) -> Result<PostStatus> {
+    ensure!(fallback.is_open(), "o estado de recuperação deve ser draft ou scheduled");
+    reconcile_publish_with_fallback(id, Some(fallback))
+}
+
+fn reconcile_publish_with_fallback(
+    id: i64,
+    fallback: Option<PostStatus>,
+) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (previous, attempt_at) = publishing_previous_status(&tx, id)?;
-    let attempt_at = attempt_at.and_then(|s| parse_ts(s).ok()).ok_or_else(|| {
-        anyhow::anyhow!("post #{id} não tem instante de tentativa; não é seguro reconciliar")
+    let (saved_previous, attempt_at) = publishing_recovery_metadata(&tx, id)?;
+    if let Some(attempt_at) = attempt_at.and_then(|s| parse_ts(s).ok()) {
+        let elapsed = Utc::now().signed_duration_since(attempt_at);
+        ensure!(
+            elapsed.num_seconds() >= PUBLISH_STALE_AFTER_SECS,
+            "publicação do post #{id} pode ainda estar em andamento; confira o LinkedIn e aguarde antes de liberar"
+        );
+    }
+    let previous = fallback.or(saved_previous).ok_or_else(|| {
+        anyhow::anyhow!(
+            "post #{id} tem dados de publicação legados ambíguos; confira o LinkedIn e escolha explicitamente draft ou scheduled para recuperar"
+        )
     })?;
-    let elapsed = Utc::now().signed_duration_since(attempt_at);
-    ensure!(
-        elapsed.num_seconds() >= PUBLISH_STALE_AFTER_SECS,
-        "publicação do post #{id} pode ainda estar em andamento; confira o LinkedIn e aguarde antes de liberar"
-    );
     let changed = tx.execute(
         "UPDATE posts SET status = ?1, publish_previous_status = NULL,
                           publish_attempt_at = NULL, publish_attempt_token = NULL,

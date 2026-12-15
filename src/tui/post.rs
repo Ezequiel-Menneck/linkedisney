@@ -179,6 +179,23 @@ impl PostApp {
                             self.detail = None;
                         }
                         self.reload();
+                    } else if action == "release_draft" || action == "release_scheduled" {
+                        let fallback = if action == "release_draft" {
+                            PostStatus::Draft
+                        } else {
+                            PostStatus::Scheduled
+                        };
+                        match crate::db::reconcile_publish_as(id, fallback) {
+                            Ok(previous) => super::toast_set(
+                                &mut self.toast,
+                                format!("#{id} recuperado como {previous}"),
+                            ),
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                        }
+                        if from_detail {
+                            self.detail = None;
+                        }
+                        self.reload();
                     } else {
                         match crate::db::delete_post(id) {
                             Ok(()) => {
@@ -188,6 +205,12 @@ impl PostApp {
                         }
                         self.reload();
                     }
+                }
+                KeyCode::Char('d') if *action == "release" => {
+                    self.confirming_action = Some((*id, "release_draft"));
+                }
+                KeyCode::Char('s') if *action == "release" => {
+                    self.confirming_action = Some((*id, "release_scheduled"));
                 }
                 _ => self.confirming_action = None,
             }
@@ -416,6 +439,23 @@ impl PostApp {
             return Ok(());
         }
 
+        match crate::db::publish_attempt_is_current(id, &attempt.token) {
+            Ok(true) => {}
+            Ok(false) => {
+                super::toast_set(
+                    &mut self.toast,
+                    "a reserva mudou antes do envio; nenhuma requisição foi iniciada",
+                );
+                self.reload();
+                return Ok(());
+            }
+            Err(e) => {
+                super::toast_set(&mut self.toast, format!("não foi possível validar a reserva: {e}"));
+                self.reload();
+                return Ok(());
+            }
+        }
+
         super::toast_set(&mut self.toast, "postando...");
         match publish(&post.content) {
             Ok(ext) => match crate::db::confirm_published(id, &attempt.token, &ext) {
@@ -565,7 +605,13 @@ impl PostApp {
                     "# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)"
                 ),
                 "release" => format!(
-                    "# liberar reserva de #{id}? Só se o post NÃO estiver publicado no LinkedIn (Enter: confirmo · qualquer: não)"
+                    "# #{id}: verifique o LinkedIn. A liberação pode duplicar se instância suspensa retomar. Enter: salvo · D/S: escolha destino"
+                ),
+                "release_draft" => format!(
+                    "# recuperar #{id} como rascunho? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: sim · outra: cancelar"
+                ),
+                "release_scheduled" => format!(
+                    "# recuperar #{id} como agendado? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: sim · outra: cancelar"
                 ),
                 _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
