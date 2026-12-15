@@ -83,6 +83,7 @@ fn migrate(conn: &Connection) -> Result<()> {
             linkedin_post_id TEXT,
             publish_previous_status TEXT,
             publish_attempt_at TEXT,
+            publish_attempt_token TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );",
@@ -103,24 +104,19 @@ fn migrate(conn: &Connection) -> Result<()> {
             "publish_attempt_at",
             "ALTER TABLE posts ADD COLUMN publish_attempt_at TEXT",
         ),
+        (
+            "publish_attempt_token",
+            "ALTER TABLE posts ADD COLUMN publish_attempt_token TEXT",
+        ),
     ] {
         if !post_cols.iter().any(|c| c == col) {
             conn.execute_batch(&format!("{ddl};"))?;
         }
     }
 
-    // Normaliza reservas legadas (criadas antes destes campos existirem) para
-    // que a reconciliação nunca dependa de fallback silencioso nem libere uma
-    // tentativa potencialmente ainda em execução.
-    conn.execute_batch(
-        "UPDATE posts
-            SET publish_previous_status = COALESCE(
-                    publish_previous_status,
-                    CASE WHEN scheduled_at IS NOT NULL THEN 'scheduled' ELSE 'draft' END),
-                publish_attempt_at = COALESCE(publish_attempt_at, updated_at)
-          WHERE status = 'publishing'
-            AND (publish_previous_status IS NULL OR publish_attempt_at IS NULL);",
-    )?;
+    // Reservas legadas sem metadados confiáveis permanecem ambíguas. Não
+    // inferimos o estado anterior por `scheduled_at` nem a idade pela data de
+    // atualização: a reconciliação exige dados confiáveis ou decisão explícita.
 
     // Migração da v1 (schema antigo com headline/about/style_rules/cta_preference).
     let cols: Vec<String> = {
@@ -340,10 +336,20 @@ pub fn schedule_post(id: i64, at: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Reserva vencedora de uma publicação: identifica a tentativa e guarda o
+/// estado anterior para eventual restauração.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishAttempt {
+    pub previous: PostStatus,
+    /// Token único da tentativa. Confirmação e liberação só valem para o token
+    /// vigente, impedindo que uma tentativa antiga altere uma tentativa nova.
+    pub token: String,
+}
+
 /// Reserva atômica para publicação: `draft`/`scheduled` -> `publishing`.
-/// Retorna o status anterior apenas para quem venceu a corrida. Impede que
-/// duas instâncias publiquem o mesmo post no LinkedIn.
-pub fn reserve_for_publish(id: i64) -> Result<Option<PostStatus>> {
+/// Retorna a tentativa apenas para quem venceu a corrida. Impede que duas
+/// instâncias publiquem o mesmo post no LinkedIn.
+pub fn reserve_for_publish(id: i64) -> Result<Option<PublishAttempt>> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let previous = match tx.query_row("SELECT status FROM posts WHERE id = ?1", [id], |r| {
@@ -360,36 +366,47 @@ pub fn reserve_for_publish(id: i64) -> Result<Option<PostStatus>> {
     let changed = tx.execute(
         "UPDATE posts
             SET status = 'publishing', publish_previous_status = ?1,
-                publish_attempt_at = ?2, updated_at = ?2
+                publish_attempt_at = ?2,
+                publish_attempt_token = lower(hex(randomblob(16))),
+                updated_at = ?2
           WHERE id = ?3 AND status IN ('draft', 'scheduled')",
         params![previous.as_str(), now, id],
     )?;
     if changed == 0 {
         return Ok(None);
     }
+    let token: String = tx.query_row(
+        "SELECT publish_attempt_token FROM posts WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )?;
     tx.commit()?;
-    Ok(Some(previous))
+    Ok(Some(PublishAttempt { previous, token }))
 }
 
 /// Confirma publicação externa bem-sucedida: `publishing` -> `posted`.
-/// Limpa `scheduled_at` e registra o ID externo.
-pub fn confirm_published(id: i64, linkedin_id: &str) -> Result<()> {
+/// Só aceita a confirmação da tentativa vigente (token) e limpa os metadados.
+pub fn confirm_published(id: i64, token: &str, linkedin_id: &str) -> Result<()> {
     let conn = connect()?;
     let now = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE posts SET status = 'posted', posted_at = ?1, scheduled_at = NULL,
                           linkedin_post_id = ?2, publish_previous_status = NULL,
-                          publish_attempt_at = NULL, updated_at = ?1
-         WHERE id = ?3 AND status = 'publishing'",
-        params![now, linkedin_id, id],
+                          publish_attempt_at = NULL, publish_attempt_token = NULL,
+                          updated_at = ?1
+         WHERE id = ?3 AND status = 'publishing' AND publish_attempt_token = ?4",
+        params![now, linkedin_id, id, token],
     )?;
-    ensure!(changed > 0, "post #{id} não está reservado para publicação");
+    ensure!(
+        changed > 0,
+        "post #{id} não pertence a esta tentativa de publicação"
+    );
     Ok(())
 }
 
 /// Intervalo mínimo desde o início da tentativa para permitir reconciliação
-/// manual. É folgado em relação ao timeout de 30s da requisição HTTP, então
-/// uma reserva mais antiga que isto não pode mais estar em execução.
+/// manual. É apenas uma heurística adicional; a garantia contra tentativas
+/// antigas é o token de tentativa persistido.
 const PUBLISH_STALE_AFTER_SECS: i64 = 120;
 
 /// Recupera o status anterior persistido de um post em `publishing`, validando
@@ -420,26 +437,51 @@ fn publishing_previous_status(
     Ok((previous, attempt_at))
 }
 
-/// Desfaz a reserva após falha definitiva da API (nada foi publicado). Usado
-/// logo após a resposta, então não aplica o intervalo de reconciliação manual.
-pub fn release_publish(id: i64) -> Result<PostStatus> {
+/// Desfaz a reserva após falha definitiva da API (nada foi publicado). Só
+/// atua sobre a tentativa dona do token; se ela já foi reconciliada ou
+/// substituída, não mexe no estado atual. Usado logo após a resposta, então não
+/// aplica o intervalo de reconciliação manual.
+pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (previous, _) = publishing_previous_status(&tx, id)?;
+    let previous = match tx.query_row(
+        "SELECT publish_previous_status
+           FROM posts
+          WHERE id = ?1 AND status = 'publishing' AND publish_attempt_token = ?2",
+        params![id, token],
+        |r| r.get::<_, Option<String>>(0),
+    ) {
+        Ok(raw) => raw,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            anyhow::bail!("post #{id} não pertence a esta tentativa de publicação")
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let previous = previous
+        .as_deref()
+        .and_then(PostStatus::parse)
+        .filter(|s| s.is_open())
+        .ok_or_else(|| {
+            anyhow::anyhow!("post #{id} não tem status anterior válido para liberar a reserva")
+        })?;
     let changed = tx.execute(
         "UPDATE posts SET status = ?1, publish_previous_status = NULL,
-                          publish_attempt_at = NULL, updated_at = ?2
-         WHERE id = ?3 AND status = 'publishing'",
-        params![previous.as_str(), Utc::now().to_rfc3339(), id],
+                          publish_attempt_at = NULL, publish_attempt_token = NULL,
+                          updated_at = ?2
+         WHERE id = ?3 AND status = 'publishing' AND publish_attempt_token = ?4",
+        params![previous.as_str(), Utc::now().to_rfc3339(), id, token],
     )?;
-    ensure!(changed > 0, "post #{id} não está reservado para publicação");
+    ensure!(
+        changed > 0,
+        "post #{id} não pertence a esta tentativa de publicação"
+    );
     tx.commit()?;
     Ok(previous)
 }
 
-/// Reconciliação manual de uma reserva abandonada. Só libera tentativas que já
-/// passaram de `PUBLISH_STALE_AFTER_SECS`, impedindo que outra instância libere
-/// um post cuja publicação ainda está em andamento.
+/// Reconciliação manual de uma reserva abandonada. Só libera tentativas mais
+/// antigas que `PUBLISH_STALE_AFTER_SECS`. Limpa o token para que uma tentativa
+/// antiga, ainda que conclua, não consiga confirmar/liberar uma reserva nova.
 pub fn reconcile_publish(id: i64) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -454,7 +496,8 @@ pub fn reconcile_publish(id: i64) -> Result<PostStatus> {
     );
     let changed = tx.execute(
         "UPDATE posts SET status = ?1, publish_previous_status = NULL,
-                          publish_attempt_at = NULL, updated_at = ?2
+                          publish_attempt_at = NULL, publish_attempt_token = NULL,
+                          updated_at = ?2
          WHERE id = ?3 AND status = 'publishing'",
         params![previous.as_str(), Utc::now().to_rfc3339(), id],
     )?;
@@ -580,8 +623,8 @@ mod tests {
     use super::*;
 
     fn publish(id: i64, external_id: &str) {
-        assert!(reserve_for_publish(id).unwrap().is_some());
-        confirm_published(id, external_id).unwrap();
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        confirm_published(id, &attempt.token, external_id).unwrap();
     }
 
     #[test]
@@ -615,7 +658,7 @@ mod tests {
         assert!(update_post_content(id, "alterado").is_err());
         assert!(schedule_post(id, Utc::now()).is_err());
         assert!(reserve_for_publish(id).unwrap().is_none());
-        assert!(confirm_published(id, "urn:li:share:2").is_err());
+        assert!(confirm_published(id, "token", "urn:li:share:2").is_err());
         assert!(revert_to_draft(id).is_err());
 
         let post = get_post(id).unwrap().unwrap();
@@ -660,10 +703,12 @@ mod tests {
 
         let id = insert_post("reservar").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        assert_eq!(reserve_for_publish(id).unwrap(), Some(PostStatus::Scheduled));
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        assert_eq!(attempt.previous, PostStatus::Scheduled);
+        assert!(!attempt.token.is_empty());
         assert!(get_post(id).unwrap().unwrap().publish_attempt_at.is_some());
 
-        confirm_published(id, "urn:li:share:77").unwrap();
+        confirm_published(id, &attempt.token, "urn:li:share:77").unwrap();
         assert_eq!(get_post(id).unwrap().unwrap().publish_attempt_at, None);
     }
 
@@ -683,8 +728,8 @@ mod tests {
 
         let id = insert_post("liberar").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        assert!(reserve_for_publish(id).unwrap().is_some());
-        assert_eq!(release_publish(id).unwrap(), PostStatus::Scheduled);
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        assert_eq!(release_publish(id, &attempt.token).unwrap(), PostStatus::Scheduled);
 
         let post = get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);
@@ -713,12 +758,16 @@ mod tests {
 
         let id = insert_post("abandonado").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        assert!(reserve_for_publish(id).unwrap().is_some());
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
         backdate_attempt(id, PUBLISH_STALE_AFTER_SECS + 60);
 
         assert_eq!(reconcile_publish(id).unwrap(), PostStatus::Scheduled);
+        assert!(confirm_published(id, &attempt.token, "urn:li:share:old").is_err());
+        let next = reserve_for_publish(id).unwrap().expect("nova reserva");
+        assert!(release_publish(id, &attempt.token).is_err());
+        assert!(confirm_published(id, &next.token, "urn:li:share:new").is_ok());
         let post = get_post(id).unwrap().unwrap();
-        assert_eq!(post.status, PostStatus::Scheduled);
+        assert_eq!(post.status, PostStatus::Posted);
         assert_eq!(post.publish_attempt_at, None);
     }
 

@@ -516,8 +516,8 @@ mod tests {
 
         let original_id = db::insert_post("texto publicado original").unwrap();
         db::schedule_post(original_id, chrono::Utc::now() + Duration::hours(2)).unwrap();
-        assert!(db::reserve_for_publish(original_id).unwrap().is_some());
-        db::confirm_published(original_id, "urn:li:share:123").unwrap();
+        let attempt = db::reserve_for_publish(original_id).unwrap().expect("reserva");
+        db::confirm_published(original_id, &attempt.token, "urn:li:share:123").unwrap();
         let original = db::get_post(original_id).unwrap().unwrap();
 
         let mut app = GenerateApp::new();

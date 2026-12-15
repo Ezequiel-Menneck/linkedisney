@@ -381,8 +381,8 @@ impl PostApp {
     {
         // Reserva atômica primeiro: nenhuma transação fica aberta durante o
         // HTTP e o conteúdo lido abaixo é o estado autoritativo da reserva.
-        match crate::db::reserve_for_publish(id) {
-            Ok(Some(_)) => {}
+        let attempt = match crate::db::reserve_for_publish(id) {
+            Ok(Some(attempt)) => attempt,
             Ok(None) => {
                 super::toast_set(
                     &mut self.toast,
@@ -396,7 +396,7 @@ impl PostApp {
                 self.reload();
                 return Ok(());
             }
-        }
+        };
         let Some(post) = crate::db::get_post(id)? else {
             super::toast_set(
                 &mut self.toast,
@@ -406,7 +406,7 @@ impl PostApp {
             return Ok(());
         };
         if post.content.is_empty() {
-            if let Err(e) = crate::db::release_publish(id) {
+            if let Err(e) = crate::db::release_publish(id, &attempt.token) {
                 crate::log::error(&format!(
                     "falha ao liberar reserva do post vazio #{id}: {e:#}"
                 ));
@@ -418,7 +418,7 @@ impl PostApp {
 
         super::toast_set(&mut self.toast, "postando...");
         match publish(&post.content) {
-            Ok(ext) => match crate::db::confirm_published(id, &ext) {
+            Ok(ext) => match crate::db::confirm_published(id, &attempt.token, &ext) {
                 Ok(()) => super::toast_set(&mut self.toast, format!("post #{id} publicado!")),
                 Err(e) => {
                     // LinkedIn confirmou, mas o banco falhou. Mantemos a reserva
@@ -435,7 +435,7 @@ impl PostApp {
                 }
             },
             Err(e) if e.is_definitive() => {
-                if let Err(release_err) = crate::db::release_publish(id) {
+                if let Err(release_err) = crate::db::release_publish(id, &attempt.token) {
                     crate::log::error(&format!(
                         "falha ao desfazer reserva do post #{id}: {release_err:#}"
                     ));
@@ -715,8 +715,8 @@ mod tests {
     }
 
     fn publish(id: i64, external_id: &str) {
-        assert!(db::reserve_for_publish(id).unwrap().is_some());
-        db::confirm_published(id, external_id).unwrap();
+        let attempt = db::reserve_for_publish(id).unwrap().expect("reserva");
+        db::confirm_published(id, &attempt.token, external_id).unwrap();
     }
 
     fn posted_post(id: i64) -> Post {
@@ -886,7 +886,7 @@ mod tests {
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         // tentativa de resultado incerto: post fica reservado em `publishing`
         assert_eq!(
-            db::reserve_for_publish(id).unwrap(),
+            db::reserve_for_publish(id).unwrap().map(|attempt| attempt.previous),
             Some(PostStatus::Scheduled)
         );
         // envelhece a tentativa para permitir a reconciliação manual
