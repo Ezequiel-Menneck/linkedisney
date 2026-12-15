@@ -166,16 +166,10 @@ impl PostApp {
                             self.detail = None; // conteúdo mudou de status; reabre na lista
                         }
                     } else if action == "release" {
-                        // Reconciliação: devolve um post preso em `publishing`
-                        // ao status anterior, sem republicar.
-                        let previous = self
-                            .posts
-                            .iter()
-                            .find(|p| p.id == id)
-                            .and_then(|p| p.publish_previous_status)
-                            .unwrap_or(PostStatus::Draft);
-                        match crate::db::release_publish(id, previous) {
-                            Ok(()) => super::toast_set(
+                        // Reconciliação: libera uma reserva abandonada usando o
+                        // status anterior persistido no banco, sem republicar.
+                        match crate::db::reconcile_publish(id) {
+                            Ok(previous) => super::toast_set(
                                 &mut self.toast,
                                 format!("#{id} liberado para {previous}"),
                             ),
@@ -387,8 +381,8 @@ impl PostApp {
     {
         // Reserva atômica primeiro: nenhuma transação fica aberta durante o
         // HTTP e o conteúdo lido abaixo é o estado autoritativo da reserva.
-        let previous = match crate::db::reserve_for_publish(id) {
-            Ok(Some(previous)) => previous,
+        match crate::db::reserve_for_publish(id) {
+            Ok(Some(_)) => {}
             Ok(None) => {
                 super::toast_set(
                     &mut self.toast,
@@ -402,7 +396,7 @@ impl PostApp {
                 self.reload();
                 return Ok(());
             }
-        };
+        }
         let Some(post) = crate::db::get_post(id)? else {
             super::toast_set(
                 &mut self.toast,
@@ -412,7 +406,7 @@ impl PostApp {
             return Ok(());
         };
         if post.content.is_empty() {
-            if let Err(e) = crate::db::release_publish(id, previous) {
+            if let Err(e) = crate::db::release_publish(id) {
                 crate::log::error(&format!(
                     "falha ao liberar reserva do post vazio #{id}: {e:#}"
                 ));
@@ -441,7 +435,7 @@ impl PostApp {
                 }
             },
             Err(e) if e.is_definitive() => {
-                if let Err(release_err) = crate::db::release_publish(id, previous) {
+                if let Err(release_err) = crate::db::release_publish(id) {
                     crate::log::error(&format!(
                         "falha ao desfazer reserva do post #{id}: {release_err:#}"
                     ));
@@ -571,7 +565,7 @@ impl PostApp {
                     "# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)"
                 ),
                 "release" => format!(
-                    "# liberar a reserva do post #{id}? Só faça isto após conferir o LinkedIn. (Enter: sim · qualquer: não)"
+                    "# liberar reserva de #{id}? Só se o post NÃO estiver publicado no LinkedIn (Enter: confirmo · qualquer: não)"
                 ),
                 _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
@@ -733,7 +727,6 @@ mod tests {
             scheduled_at: Some(Utc::now() - chrono::Duration::hours(1)),
             posted_at: Some(Utc::now()),
             linkedin_post_id: Some("urn:li:share:1".into()),
-            publish_previous_status: None,
             publish_attempt_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
@@ -896,6 +889,13 @@ mod tests {
             db::reserve_for_publish(id).unwrap(),
             Some(PostStatus::Scheduled)
         );
+        // envelhece a tentativa para permitir a reconciliação manual
+        let conn = db::connect().unwrap();
+        conn.execute(
+            "UPDATE posts SET publish_attempt_at = ?1 WHERE id = ?2",
+            rusqlite::params![(Utc::now() - chrono::Duration::minutes(10)).to_rfc3339(), id],
+        )
+        .unwrap();
 
         let mut app = PostApp::new();
         app.filter = Filter::Ready;
@@ -909,7 +909,7 @@ mod tests {
 
         let post = db::get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);
-        assert_eq!(post.publish_previous_status, None);
+        assert_eq!(post.publish_attempt_at, None);
     }
 
     #[test]
