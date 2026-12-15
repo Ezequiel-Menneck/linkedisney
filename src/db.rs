@@ -1,27 +1,33 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::models::{Config, Fact, Post, PostStatus, Profile, FACT, PREF};
+use crate::models::{Config, FACT, Fact, PREF, Post, PostStatus, Profile};
 
-/// Procura a raiz do projeto (pasta com Cargo.toml ou .git) a partir do cwd.
-fn project_root() -> PathBuf {
-    let mut dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    loop {
-        if dir.join("Cargo.toml").exists() || dir.join(".git").exists() {
-            return dir;
-        }
-        match dir.parent() {
-            Some(p) => dir = p.to_path_buf(),
-            None => return std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        }
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
+    match workspace {
+        Some(path) => Ok(std::path::absolute(path)?.join(".linkedisney")),
+        None => Ok(dirs::data_local_dir()
+            .context("diretório de dados do usuário indisponível; use --workspace")?
+            .join("linkedisney")),
     }
 }
 
-// Diretório de dados alternativo, injetado por thread nos testes. Evita
-// mutação global de variáveis de ambiente e permite testes em paralelo.
+pub fn init(workspace: Option<&Path>) -> Result<()> {
+    DATA_DIR
+        .set(storage_path(workspace)?)
+        .map_err(|_| anyhow::anyhow!("diretório de dados já definido"))
+}
+
+// A substituição por thread mantém o isolamento dos testes concorrentes.
 #[cfg(test)]
 thread_local! {
     static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> =
@@ -30,35 +36,276 @@ thread_local! {
 
 #[cfg(test)]
 fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
-    TEST_DATA_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next))
+    TEST_DATA_DIR.with(|slot| slot.replace(next))
 }
 
-pub fn data_dir() -> PathBuf {
+fn data_dir() -> Result<PathBuf> {
     #[cfg(test)]
-    if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
-        fs::create_dir_all(&dir).expect("falha ao criar diretório de dados");
-        return dir;
+    if let Some(path) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
+        return Ok(path);
     }
-    let dir = project_root().join(".linkedisney");
-    fs::create_dir_all(&dir).expect("falha ao criar diretório de dados");
-    dir
+    DATA_DIR
+        .get()
+        .cloned()
+        .context("diretório de dados não definido")
 }
 
-pub fn db_path() -> PathBuf {
-    data_dir().join("linkedisney.db")
+pub fn db_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("linkedisney.db"))
 }
 
-pub fn config_path() -> PathBuf {
-    data_dir().join("config.json")
+fn config_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("config.json"))
+}
+
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other("esperava um diretório real"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_dir() -> Result<PathBuf> {
+    let dir = data_dir()?;
+    private_dir(&dir).with_context(|| format!("falha ao acessar {}", dir.display()))?;
+    Ok(dir)
+}
+
+pub(crate) fn open_private(
+    path: &Path,
+    options: &mut fs::OpenOptions,
+) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK também permite conferir o tipo sem bloquear em um FIFO.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("esperava um arquivo regular"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::Error::other(
+                "esperava um arquivo sem redirecionamento",
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
 }
 
 pub fn connect() -> Result<Connection> {
-    let conn = Connection::open(db_path()).context("falha ao abrir sqlite")?;
+    let dir = prepare_dir()?;
+    let path = dir
+        .canonicalize()
+        .with_context(|| format!("falha ao resolver {}", dir.display()))?
+        .join("linkedisney.db");
+    open_private(
+        &path,
+        fs::OpenOptions::new().read(true).write(true).create(true),
+    )
+    .with_context(|| format!("falha ao acessar {}", path.display()))?;
+    let mut conn = Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .with_context(|| format!("falha ao abrir {}", path.display()))?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-    // Duas instâncias podem disputar escrita; espera em vez de falhar na hora.
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    migrate(&conn)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    migrate(&tx)?;
+    tx.commit()?;
     Ok(conn)
+}
+
+// Um diretório temporário no mesmo sistema de arquivos permite publicar com rename.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn new(parent: &Path) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        loop {
+            let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!(".linkedisney-{}-{number}", std::process::id()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("falha ao criar {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn publish_import(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // Os dois CStrings permanecem válidos durante a chamada.
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn move_on_windows(source: &Path, destination: &Path, flags: u32) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+    let source = wide(&source.canonicalize()?);
+    let parent = destination
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let name = destination
+        .file_name()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let destination = wide(&parent.canonicalize()?.join(name));
+    // As duas sequências terminam em NUL e permanecem válidas durante a chamada.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_import(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
+    move_on_windows(source, destination, MOVEFILE_WRITE_THROUGH)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn publish_import(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "publicação atômica sem substituição indisponível nesta plataforma",
+    ))
+}
+
+pub fn import_legacy(source: &Path) -> Result<PathBuf> {
+    let dest = data_dir()?;
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => anyhow::bail!("destino já existe: {}", dest.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("falha ao acessar {}", dest.display())),
+    }
+
+    let db = source.join("linkedisney.db");
+    let config = source.join("config.json");
+    let has_db = db.try_exists()?;
+    let has_config = config.try_exists()?;
+    anyhow::ensure!(
+        has_db || has_config,
+        "nenhum dado legado em {}",
+        source.display()
+    );
+
+    let parent = dest.parent().context("destino sem diretório pai")?;
+    fs::create_dir_all(parent).with_context(|| format!("falha ao criar {}", parent.display()))?;
+    let staging = StagingDir::new(parent)?;
+    // Mantém o destino do rename dentro do staging, para o Drop limpar somente o temporário.
+    let imported = staging.0.join("data");
+    private_dir(&imported)?;
+    if has_config {
+        let file = fs::File::open(&config)
+            .with_context(|| format!("falha ao ler {}", config.display()))?;
+        write_config(&imported.join("config.json"), &read_config(&config, file)?)?;
+    }
+    if has_db {
+        let original = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("falha ao abrir banco legado {}", db.display()))?;
+        let snapshot = imported.join("linkedisney.db");
+        open_private(
+            &snapshot,
+            fs::OpenOptions::new().write(true).create_new(true),
+        )?;
+        // O backup do SQLite inclui transações confirmadas que ainda estejam no WAL.
+        original.backup(rusqlite::DatabaseName::Main, &snapshot, None)?;
+        let mut copied = Connection::open(&snapshot)?;
+        let tx = copied.transaction()?;
+        migrate(&tx)?;
+        tx.commit()?;
+    }
+    match publish_import(&imported, &dest) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("destino já existe: {}", dest.display());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("falha ao importar para {}", dest.display()));
+        }
+    }
+    Ok(dest)
 }
 
 fn migrate(conn: &Connection) -> Result<()> {
@@ -126,12 +373,12 @@ fn migrate(conn: &Connection) -> Result<()> {
     };
     if cols.iter().any(|c| c == "headline") {
         create_profile_new(conn)?;
-        let _ = conn.execute_batch(
+        conn.execute_batch(
             "INSERT OR REPLACE INTO profile_new (id, name, role, bio, industry, audience, topics, tone, language)
              SELECT id, name, headline, about, industry, audience, style_rules, tone, 'português' FROM profile WHERE id = 1;
              DROP TABLE profile;
              ALTER TABLE profile_new RENAME TO profile;",
-        );
+        )?;
     }
 
     // Campos novos do perfil (dossiê: Voice/Strategy) — compatível com DBs existentes.
@@ -141,8 +388,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (col, ddl) in [
-        ("voice_prefs", "ALTER TABLE profile ADD COLUMN voice_prefs TEXT NOT NULL DEFAULT ''"),
-        ("goals", "ALTER TABLE profile ADD COLUMN goals TEXT NOT NULL DEFAULT ''"),
+        (
+            "voice_prefs",
+            "ALTER TABLE profile ADD COLUMN voice_prefs TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "goals",
+            "ALTER TABLE profile ADD COLUMN goals TEXT NOT NULL DEFAULT ''",
+        ),
     ] {
         if !cols.iter().any(|c| c == col) {
             conn.execute_batch(&format!("{ddl};"))?;
@@ -182,42 +435,102 @@ fn create_profile_new(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn load_config() -> Config {
-    fs::read_to_string(config_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn read_config(path: &Path, file: fs::File) -> Result<Config> {
+    serde_json::from_reader(file)
+        .with_context(|| format!("configuração inválida em {}", path.display()))
 }
 
-pub fn save_config(cfg: &Config) -> Result<()> {
-    fs::write(config_path(), serde_json::to_string_pretty(cfg)?)?;
+pub fn load_config() -> Result<Config> {
+    let dir = data_dir()?;
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => {
+            prepare_dir()?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(e) => return Err(e).with_context(|| format!("falha ao acessar {}", dir.display())),
+    }
+    let path = config_path()?;
+    match open_private(&path, fs::OpenOptions::new().read(true)) {
+        Ok(file) => read_config(&path, file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(e).with_context(|| format!("falha ao acessar {}", path.display())),
+    }
+}
+
+fn write_config(path: &Path, cfg: &Config) -> Result<()> {
+    let mut file = open_private(path, fs::OpenOptions::new().write(true).create_new(true))?;
+    serde_json::to_writer_pretty(&mut file, cfg)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
     Ok(())
 }
 
-pub fn load_profile() -> Profile {
-    match connect() {
-        Ok(conn) => conn
-            .query_row(
-                "SELECT name, role, bio, industry, audience, topics, tone, language, voice_prefs, goals FROM profile WHERE id = 1",
-                [],
-                |r| {
-                    Ok(Profile {
-                        name: r.get(0)?,
-                        role: r.get(1)?,
-                        bio: r.get(2)?,
-                        industry: r.get(3)?,
-                        audience: r.get(4)?,
-                        topics: r.get(5)?,
-                        tone: r.get(6)?,
-                        language: r.get(7)?,
-                        voice_prefs: r.get(8)?,
-                        goals: r.get(9)?,
-                    })
-                },
-            )
-            .unwrap_or_default(),
-        Err(_) => Profile::default(),
-    }
+pub fn save_config(cfg: &Config) -> Result<()> {
+    let dir = prepare_dir()?;
+    let staging = StagingDir::new(&dir)?;
+    let temp = staging.0.join("config.json");
+    write_config(&temp, cfg)?;
+    let path = dir.join("config.json");
+
+    #[cfg(unix)]
+    let directory = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)
+            .with_context(|| format!("falha ao abrir {} para sincronização", dir.display()))?
+    };
+
+    #[cfg(windows)]
+    let result = {
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        move_on_windows(
+            &temp,
+            &path,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    #[cfg(not(windows))]
+    let result = fs::rename(temp, &path);
+
+    result.with_context(|| format!("falha ao salvar {}", path.display()))?;
+
+    #[cfg(unix)]
+    directory.sync_all().with_context(|| {
+        format!(
+            "configuração substituída, mas falhou a sincronização de {}",
+            dir.display()
+        )
+    })?;
+
+    Ok(())
+}
+
+pub fn load_profile() -> Result<Profile> {
+    Ok(connect()?
+        .query_row(
+            "SELECT name, role, bio, industry, audience, topics, tone, language, voice_prefs, goals FROM profile WHERE id = 1",
+            [],
+            |r| {
+                Ok(Profile {
+                    name: r.get(0)?,
+                    role: r.get(1)?,
+                    bio: r.get(2)?,
+                    industry: r.get(3)?,
+                    audience: r.get(4)?,
+                    topics: r.get(5)?,
+                    tone: r.get(6)?,
+                    language: r.get(7)?,
+                    voice_prefs: r.get(8)?,
+                    goals: r.get(9)?,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 pub fn save_profile(p: &Profile) -> Result<()> {
@@ -236,7 +549,10 @@ const POST_COLS: &str =
 
 fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     let dt = |i: usize| -> DateTime<Utc> {
-        r.get::<_, String>(i).ok().and_then(|s| parse_ts(s).ok()).unwrap_or_else(Utc::now)
+        r.get::<_, String>(i)
+            .ok()
+            .and_then(|s| parse_ts(s).ok())
+            .unwrap_or_else(Utc::now)
     };
     let raw_status: String = r.get(2)?;
     let status = PostStatus::parse(&raw_status).ok_or_else(|| {
@@ -665,10 +981,10 @@ pub fn insert_fact(kind: &str, content: &str, topics: &str) -> Result<i64> {
 
 pub fn list_facts() -> Result<Vec<Fact>> {
     let conn = connect()?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {FACT_COLS} FROM facts ORDER BY id ASC"
-    ))?;
-    let facts = stmt.query_map([], row_to_fact)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut stmt = conn.prepare(&format!("SELECT {FACT_COLS} FROM facts ORDER BY id ASC"))?;
+    let facts = stmt
+        .query_map([], row_to_fact)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(facts)
 }
 
@@ -724,6 +1040,128 @@ pub mod test_support {
 mod tests {
     use super::test_support::TestDb;
     use super::*;
+
+    #[test]
+    fn default_storage_uses_platform_user_directory() {
+        let platform_dir = dirs::data_local_dir().unwrap();
+        assert_eq!(
+            storage_path(None).unwrap(),
+            platform_dir.join("linkedisney")
+        );
+    }
+
+    #[test]
+    fn saving_config_atomically_replaces_the_previous_preferences() {
+        let _db = TestDb::new("config_replace");
+        let mut cfg = Config {
+            ai_model: "primeiro modelo".into(),
+            ai_api_key: "chave privada".into(),
+            ..Config::default()
+        };
+        save_config(&cfg).unwrap();
+        assert_eq!(load_config().unwrap().ai_model, "primeiro modelo");
+
+        cfg.ai_model = "segundo modelo".into();
+        save_config(&cfg).unwrap();
+        let loaded = load_config().unwrap();
+        assert_eq!(loaded.ai_model, "segundo modelo");
+        assert!(loaded.ai_api_key.is_empty());
+        let raw = fs::read_to_string(config_path().unwrap()).unwrap();
+        assert!(!raw.contains("chave privada"));
+    }
+
+    #[test]
+    fn import_publication_preserves_even_an_empty_destination() {
+        let _db = TestDb::new("import_existing_empty");
+        let root = data_dir().unwrap();
+        let staged = root.join("staged");
+        let destination = root.join("destination");
+        fs::create_dir(&staged).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(staged.join("config.json"), "{}").unwrap();
+
+        assert!(publish_import(&staged, &destination).is_err());
+        assert!(staged.join("config.json").is_file());
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_storage_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _db = TestDb::new("private_symlinks");
+        let root = data_dir().unwrap();
+        let target = root.join("target");
+        fs::write(&target, "{}").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let config = config_path().unwrap();
+        symlink(&target, &config).unwrap();
+        let err = open_private(&config, fs::OpenOptions::new().read(true)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert!(load_config().is_err());
+
+        let db = db_path().unwrap();
+        symlink(&target, &db).unwrap();
+        assert!(connect().is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "{}");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_auxiliary_files_are_private_during_writes_and_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _db = TestDb::new("sqlite_auxiliary_permissions");
+        let dir = data_dir().unwrap();
+        let path = db_path().unwrap();
+        let assert_mode = |path: &Path, expected| {
+            let mode = fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, expected, "{}", path.display());
+        };
+        let mut conn = connect().unwrap();
+        assert_mode(&dir, 0o700);
+        assert_mode(&path, 0o600);
+        save_config(&Config::default()).unwrap();
+        assert_mode(&config_path().unwrap(), 0o600);
+
+        let transaction = conn.transaction().unwrap();
+        transaction
+            .execute("INSERT INTO profile (id, name) VALUES (1, 'Perfil')", [])
+            .unwrap();
+        assert_mode(&dir.join("linkedisney.db-journal"), 0o600);
+        transaction.commit().unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        conn.execute("UPDATE profile SET name = 'Perfil no WAL'", [])
+            .unwrap();
+
+        let assert_wal_mode = || {
+            assert_mode(&dir.join("linkedisney.db-wal"), 0o600);
+            assert_mode(&dir.join("linkedisney.db-shm"), 0o600);
+        };
+        assert_wal_mode();
+        let reopened = connect().unwrap();
+        assert_wal_mode();
+        assert_eq!(load_profile().unwrap().name, "Perfil no WAL");
+        drop(reopened);
+        drop(conn);
+
+        let reopened = connect().unwrap();
+        let journal_mode: String = reopened
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
+        assert_wal_mode();
+        assert_eq!(load_profile().unwrap().name, "Perfil no WAL");
+    }
 
     fn publish(id: i64, external_id: &str) {
         let attempt = reserve_for_publish(id).unwrap().expect("reserva");

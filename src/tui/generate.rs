@@ -32,10 +32,10 @@ pub struct GenerateApp {
 }
 
 impl GenerateApp {
-    pub fn new() -> Self {
-        Self {
-            cfg: db::load_config().resolved(),
-            profile: db::load_profile(),
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            cfg: db::load_config()?.resolved(),
+            profile: db::load_profile()?,
             history: vec![(
                 "assistant".into(),
                 "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema? Sobre o que você quer\
@@ -53,7 +53,7 @@ impl GenerateApp {
             pending_rx: None,
             spinner_tick: 0,
             blink: true,
-        }
+        })
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -204,7 +204,7 @@ impl GenerateApp {
         if !self.cfg.ai_ready() {
             super::toast_set(
                 &mut self.toast,
-                "configure a IA em Configure (tab IA) antes de gerar",
+                "defina AI_API_KEY ou OPENAI_API_KEY antes de gerar",
             );
             return Ok(());
         }
@@ -520,7 +520,7 @@ mod tests {
         db::confirm_published(original_id, &attempt.token, "urn:li:share:123").unwrap();
         let original = db::get_post(original_id).unwrap().unwrap();
 
-        let mut app = GenerateApp::new();
+        let mut app = GenerateApp::new().unwrap();
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL))
             .unwrap();
         assert!(app.picker.is_some());
@@ -557,7 +557,7 @@ mod tests {
         let _db = TestDb::new("generate_draft");
         let id = db::insert_post("rascunho original").unwrap();
 
-        let mut app = GenerateApp::new();
+        let mut app = GenerateApp::new().unwrap();
         app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL))
             .unwrap();
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE))

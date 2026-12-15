@@ -56,9 +56,9 @@ impl HubApp {
                     KeyCode::Up => self.sel = (self.sel + self.menu.len() - 1) % self.menu.len(),
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         let target: Result<()> = match self.sel {
-                            0 => super::ConfigureApp::new().run_in_hub(term),
-                            1 => super::GenerateApp::new().run_in_hub(term),
-                            _ => super::PostApp::new().run_in_hub(term),
+                            0 => super::ConfigureApp::new()?.run_in_hub(term),
+                            1 => super::GenerateApp::new()?.run_in_hub(term),
+                            _ => super::PostApp::new()?.run_in_hub(term),
                         };
                         target?;
                     }

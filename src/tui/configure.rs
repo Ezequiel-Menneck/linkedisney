@@ -29,9 +29,9 @@ const PROFILE_FIELDS: [&str; 10] = [
     "objetivos",
 ];
 
-const AI_FIELDS: [&str; 3] = ["base url", "modelo", "api key"];
+const AI_FIELDS: [&str; 2] = ["base url", "modelo"];
 
-const LI_FIELDS: [&str; 4] = ["client id", "client secret", "access token", "author urn"];
+const LI_FIELDS: [&str; 1] = ["author urn"];
 
 pub struct ConfigureApp {
     profile: Profile,
@@ -50,31 +50,30 @@ pub struct ConfigureApp {
 }
 
 impl ConfigureApp {
-    pub fn new() -> Self {
-        let facts = db::list_facts().unwrap_or_default();
-        Self {
-            profile: db::load_profile(),
-            cfg: db::load_config(),
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            profile: db::load_profile()?,
+            cfg: db::load_config()?,
             tab: 0,
             field: 0,
             editing: false,
-            facts,
+            facts: db::list_facts()?,
             fact_sel: 0,
             fact_edit: None,
             fact_new: false,
             status: String::new(),
             toast: None,
             blink: true,
-        }
+        })
     }
 
     pub fn run(mut self) -> Result<()> {
         let mut term = super::setup()?;
         let res = self.event_loop(&mut term);
         super::teardown(term);
-        self.save()?;
-        println!("salvo em {}", db::db_path().display());
-        res
+        res?;
+        println!("salvo em {}", db::db_path()?.display());
+        Ok(())
     }
 
     fn event_loop(&mut self, term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<()> {
@@ -140,8 +139,14 @@ impl ConfigureApp {
                 super::toast_set(&mut self.toast, "salvo!");
             }
             KeyCode::Enter => self.editing = true,
-            KeyCode::Tab | KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
-            KeyCode::Left => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
+            KeyCode::Tab | KeyCode::Right => {
+                self.tab = (self.tab + 1) % TABS.len();
+                self.field = 0;
+            }
+            KeyCode::Left => {
+                self.tab = (self.tab + TABS.len() - 1) % TABS.len();
+                self.field = 0;
+            }
             KeyCode::Down => self.field = (self.field + 1) % n_fields,
             KeyCode::Up => self.field = (self.field + n_fields - 1) % n_fields,
             _ => {}
@@ -230,8 +235,14 @@ impl ConfigureApp {
                 super::toast_set(&mut self.toast, "registro excluído da base");
             }
             KeyCode::Enter if n > 0 => self.fact_edit = Some((self.fact_sel, false)),
-            KeyCode::Tab | KeyCode::Right => self.tab = (self.tab + 1) % TABS.len(),
-            KeyCode::Left => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
+            KeyCode::Tab | KeyCode::Right => {
+                self.tab = (self.tab + 1) % TABS.len();
+                self.field = 0;
+            }
+            KeyCode::Left => {
+                self.tab = (self.tab + TABS.len() - 1) % TABS.len();
+                self.field = 0;
+            }
             KeyCode::Down if n > 0 => self.fact_sel = (self.fact_sel + 1) % n,
             KeyCode::Up if n > 0 => self.fact_sel = (self.fact_sel + n - 1) % n,
             _ => {}
@@ -263,15 +274,9 @@ impl ConfigureApp {
             },
             1 => match self.field {
                 0 => &mut self.cfg.ai_base_url,
-                1 => &mut self.cfg.ai_model,
-                _ => &mut self.cfg.ai_api_key,
+                _ => &mut self.cfg.ai_model,
             },
-            _ => match self.field {
-                0 => &mut self.cfg.li_client_id,
-                1 => &mut self.cfg.li_client_secret,
-                2 => &mut self.cfg.linkedin_access_token,
-                _ => &mut self.cfg.linkedin_author_urn,
-            },
+            _ => &mut self.cfg.linkedin_author_urn,
         }
     }
 
@@ -291,15 +296,9 @@ impl ConfigureApp {
             },
             1 => match self.field {
                 0 => self.cfg.ai_base_url.clone(),
-                1 => self.cfg.ai_model.clone(),
-                _ => self.cfg.ai_api_key.clone(),
+                _ => self.cfg.ai_model.clone(),
             },
-            _ => match self.field {
-                0 => self.cfg.li_client_id.clone(),
-                1 => self.cfg.li_client_secret.clone(),
-                2 => self.cfg.linkedin_access_token.clone(),
-                _ => self.cfg.linkedin_author_urn.clone(),
-            },
+            _ => self.cfg.linkedin_author_urn.clone(),
         }
     }
 
@@ -336,10 +335,7 @@ impl ConfigureApp {
             let saved_field = self.field;
             for i in 0..names.len() {
                 self.field = i;
-                let mut v = self.value();
-                if names[i] == "api key" || names[i] == "access token" || names[i] == "client secret" {
-                    v = mask(&v);
-                }
+                let v = self.value();
                 vals.push(if self.editing && i == saved_field {
                     let caret = if super::blink_on() { "│" } else { "" };
                     format!("> {v}{caret}")
@@ -373,8 +369,8 @@ impl ConfigureApp {
 
         let hint = match self.tab {
             0 => "informe aqui quem você é — a IA usa esses campos para gerar seus posts",
-            1 => "qualquer API compatível com chat/completions (OpenAI, gateways como OpenCode, LM Studio...)",
-            2 => "token e URN do app/a empresa no LinkedIn (author urn ex: urn:li:person:XXXX)",
+            1 => "defina AI_API_KEY ou OPENAI_API_KEY no ambiente",
+            2 => "defina LINKEDIN_ACCESS_TOKEN no ambiente",
             _ => "",
         };
         let status = if self.status.is_empty() { hint.to_string() } else { self.status.clone() };
@@ -389,16 +385,6 @@ impl ConfigureApp {
             chunks[2],
         );
         cursor
-    }
-}
-
-pub fn mask(s: &str) -> String {
-    if s.is_empty() {
-        String::new()
-    } else if s.len() > 2 {
-        format!("{}{}", "*".repeat(s.len() - 2), &s[s.len() - 2..])
-    } else {
-        "*".repeat(s.len())
     }
 }
 

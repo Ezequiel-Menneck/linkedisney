@@ -38,9 +38,9 @@ pub struct PostApp {
 }
 
 impl PostApp {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         let mut app = Self {
-            cfg: crate::db::load_config().resolved(),
+            cfg: crate::db::load_config()?.resolved(),
             filter: Filter::Ready,
             posts: vec![],
             list: ListState::default(),
@@ -54,11 +54,8 @@ impl PostApp {
             toast: None,
             blink: true,
         };
-        app.reload();
-        if !app.posts.is_empty() {
-            app.list.select(Some(0));
-        }
-        app
+        app.reload()?;
+        Ok(app)
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -103,7 +100,7 @@ impl PostApp {
                         match crate::db::update_post_content(id, &text) {
                             Ok(()) => {
                                 self.editor = None;
-                                self.reload();
+                                self.reload()?;
                                 super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
                             }
                             Err(e) => super::toast_set(&mut self.toast, e.to_string()),
@@ -193,7 +190,7 @@ impl PostApp {
                         if from_detail {
                             self.detail = None;
                         }
-                        self.reload();
+                        self.reload()?;
                     } else if action == "release_draft" || action == "release_scheduled" {
                         if action == "release_scheduled" {
                             self.legacy_recovery_schedule = Some(id);
@@ -213,7 +210,7 @@ impl PostApp {
                             if from_detail {
                                 self.detail = None;
                             }
-                            self.reload();
+                            self.reload()?;
                         }
                     } else {
                         match crate::db::delete_post(id) {
@@ -222,7 +219,7 @@ impl PostApp {
                             }
                             Err(e) => super::toast_set(&mut self.toast, e.to_string()),
                         }
-                        self.reload();
+                        self.reload()?;
                     }
                 }
                 KeyCode::Char('d') if *action == "release" => {
@@ -293,7 +290,7 @@ impl PostApp {
                     Filter::Scheduled => Filter::Posted,
                     Filter::Posted => Filter::Ready,
                 };
-                self.reload();
+                self.reload()?;
             }
             KeyCode::Left => {
                 self.filter = match self.filter {
@@ -301,7 +298,7 @@ impl PostApp {
                     Filter::Scheduled => Filter::Ready,
                     Filter::Posted => Filter::Scheduled,
                 };
-                self.reload();
+                self.reload()?;
             }
             KeyCode::Down => {
                 let n = self.posts.len();
@@ -366,7 +363,7 @@ impl PostApp {
                                     &mut self.toast,
                                     format!("#{} voltou para rascunho", p.id),
                                 );
-                                self.reload();
+                                self.reload()?;
                             }
                             Err(e) => super::toast_set(&mut self.toast, e.to_string()),
                         }
@@ -391,7 +388,7 @@ impl PostApp {
         self.list.selected().and_then(|i| self.posts.get(i)).cloned()
     }
 
-    fn reload(&mut self) {
+    fn reload(&mut self) -> Result<()> {
         let statuses: &[PostStatus] = match self.filter {
             // Publicações com resultado incerto ficam visíveis aqui para o
             // usuário perceber que o post está reservado (não some da TUI).
@@ -399,13 +396,14 @@ impl PostApp {
             Filter::Scheduled => &[PostStatus::Scheduled],
             Filter::Posted => &[PostStatus::Posted],
         };
-        self.posts = crate::db::list_posts(statuses).unwrap_or_default();
+        self.posts = crate::db::list_posts(statuses)?;
         if self.posts.is_empty() {
             self.list.select(None);
         } else {
             let i = self.list.selected().unwrap_or(0).min(self.posts.len() - 1);
             self.list.select(Some(i));
         }
+        Ok(())
     }
 
     fn post_now(&mut self, id: i64) -> Result<()> {
@@ -430,12 +428,12 @@ impl PostApp {
                     &mut self.toast,
                     "post já está sendo publicado ou já foi publicado",
                 );
-                self.reload();
+                self.reload()?;
                 return Ok(());
             }
             Err(e) => {
                 super::toast_set(&mut self.toast, format!("falha ao reservar publicação: {e}"));
-                self.reload();
+                self.reload()?;
                 return Ok(());
             }
         };
@@ -444,7 +442,7 @@ impl PostApp {
                 &mut self.toast,
                 format!("post #{id} desapareceu após a reserva"),
             );
-            self.reload();
+            self.reload()?;
             return Ok(());
         };
         if post.content.is_empty() {
@@ -454,7 +452,7 @@ impl PostApp {
                 ));
             }
             super::toast_set(&mut self.toast, "post vazio — nada a publicar");
-            self.reload();
+            self.reload()?;
             return Ok(());
         }
 
@@ -465,12 +463,12 @@ impl PostApp {
                     &mut self.toast,
                     "a reserva mudou antes do envio; nenhuma requisição foi iniciada",
                 );
-                self.reload();
+                self.reload()?;
                 return Ok(());
             }
             Err(e) => {
                 super::toast_set(&mut self.toast, format!("não foi possível validar a reserva: {e}"));
-                self.reload();
+                self.reload()?;
                 return Ok(());
             }
         }
@@ -511,7 +509,7 @@ impl PostApp {
                     format!("erro incerto: {e} — confira o LinkedIn antes de tentar de novo");
             }
         }
-        self.reload();
+        self.reload()?;
         Ok(())
     }
 
@@ -528,7 +526,7 @@ impl PostApp {
             )),
             Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
         }
-        self.reload();
+        self.reload()?;
         Ok(())
     }
 
@@ -544,7 +542,7 @@ impl PostApp {
             }
             Err(e) => super::toast_set(&mut self.toast, e.to_string()),
         }
-        self.reload();
+        self.reload()?;
         Ok(())
     }
 
@@ -839,7 +837,7 @@ mod tests {
     fn editor_counts_unicode_characters_instead_of_utf8_bytes() {
         let _db = TestDb::new("post_editor_unicode");
         let id = db::insert_post("rascunho").unwrap();
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.editor = Some((id, "é".repeat(1999)));
 
         app.handle_event(key(KeyCode::Char('a'))).unwrap();
@@ -889,9 +887,9 @@ mod tests {
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         publish(id, "urn:li:share:9");
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Posted;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         for c in ['p', 's', 'e', 'u'] {
@@ -913,9 +911,9 @@ mod tests {
         let id = db::insert_post("publicado").unwrap();
         publish(id, "urn:li:share:3");
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Posted;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         app.handle_event(key(KeyCode::Enter)).unwrap();
@@ -936,9 +934,9 @@ mod tests {
         let id = db::insert_post("agendado").unwrap();
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Scheduled;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         app.handle_event(key(KeyCode::Char('u'))).unwrap();
@@ -954,9 +952,9 @@ mod tests {
 
         let id = db::insert_post("rascunho").unwrap();
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Ready;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         app.handle_event(key(KeyCode::Char('p'))).unwrap();
@@ -979,7 +977,7 @@ mod tests {
         // reserva torna o post não editável, forçando falha no UPDATE
         assert!(db::reserve_for_publish(id).unwrap().is_some());
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.editor = Some((id, "texto que não pode ser perdido".into()));
         app.editor_confirm = true;
 
@@ -996,9 +994,9 @@ mod tests {
         let _db = TestDb::new("post_stale");
 
         let id = db::insert_post("rascunho").unwrap();
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Ready;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         // outra instância reserva o post antes desta confirmar
@@ -1037,9 +1035,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.filter = Filter::Ready;
-        app.reload();
+        app.reload().unwrap();
         app.list.select(Some(0));
 
         app.handle_event(key(KeyCode::Char('u'))).unwrap();
@@ -1059,7 +1057,7 @@ mod tests {
         let id = db::insert_post("conteúdo").unwrap();
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
 
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
         app.publish(id, |_| {
             Err(crate::linkedin::PublishError::definitive("rejeitado"))
         })
@@ -1075,12 +1073,12 @@ mod tests {
         let _db = TestDb::new("post_success_db_fail");
 
         let id = db::insert_post("conteúdo").unwrap();
-        let mut app = PostApp::new();
+        let mut app = PostApp::new().unwrap();
 
         app.publish(id, |_| {
             // simula o banco local sumindo antes da confirmação (não é possível
             // excluir um post em `publishing`, então removemos o arquivo)
-            std::fs::remove_file(db::db_path()).unwrap();
+            std::fs::remove_file(db::db_path().unwrap()).unwrap();
             Ok("urn:li:share:1".into())
         })
         .unwrap();

@@ -87,7 +87,7 @@ fn parse_query(query: &str) -> Vec<(String, String)> {
 
 pub async fn login(cfg: &Config) -> Result<LoggedIn> {
     if !cfg.oauth_ready() {
-        bail!("LinkedIn_client_id/secret ausentes — configure em Configure (aba LinkedIn) ou no .env");
+        bail!("defina LINKEDIN_CLIENT_ID e LINKEDIN_CLIENT_SECRET");
     }
     let client_id = cfg.li_client_id.trim();
     let client_secret = cfg.li_client_secret.trim();
@@ -103,7 +103,7 @@ pub async fn login(cfg: &Config) -> Result<LoggedIn> {
     } else {
         redirect_uri.replace(':', "%3A").replace('/', "%2F")
     };
-    println!(
+    eprintln!(
         "\n↻ conferindo: o Redirect URL registrado no app do LinkedIn deve ser EXATAMENTE:\n  {redirect_uri}\n"
     );
     let auth_url = format!(
@@ -111,8 +111,8 @@ pub async fn login(cfg: &Config) -> Result<LoggedIn> {
          &state={state}&scope={scope_encoded}"
     );
 
-    println!("Abrindo navegador para login no LinkedIn...");
-    println!("(se não abrir, cole esta URL no navegador):\n{auth_url}");
+    eprintln!("Abrindo navegador para login no LinkedIn...");
+    eprintln!("(se não abrir, cole esta URL no navegador):\n{auth_url}");
     open_browser(&auth_url);
 
     let code = wait_callback_blocking(port, &state)?;
@@ -156,7 +156,7 @@ pub async fn login(cfg: &Config) -> Result<LoggedIn> {
 fn wait_callback_blocking(port: u16, state: &str) -> Result<String> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("não consegui usar a porta {port} (é otra instância rodando?)"))?;
-    println!("aguardando callback em http://localhost:{port}/callback ...");
+    eprintln!("aguardando callback em http://localhost:{port}/callback ...");
     for _ in 0..40 {
         let (mut conn, _) = listener.accept()?;
         let mut buf = [0u8; 8192];
@@ -172,7 +172,6 @@ fn wait_callback_blocking(port: u16, state: &str) -> Result<String> {
         })?;
         drop(conn);
         let path = line.split(' ').nth(1).unwrap_or("").to_string();
-        println!("[callback] {path}"); // debug: o que o navegador mandou
         let Some(q) = path.split_once('?').map(|(_, g)| g) else { continue };
         let params = parse_query(q);
         if let Some((_, err)) = params.iter().find(|(k, _)| k == "error") {
@@ -197,7 +196,7 @@ fn wait_callback_blocking(port: u16, state: &str) -> Result<String> {
             }
             return Err(anyhow!("state divergente (possível CSRF) — tente de novo"));
         }
-        println!("callback sem code? tentando de novo...");
+        eprintln!("callback sem code? tentando de novo...");
     }
     bail!("timeout: callback não chegou")
 }
