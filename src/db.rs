@@ -347,8 +347,8 @@ pub struct PublishAttempt {
 }
 
 /// Reserva atômica para publicação: `draft`/`scheduled` -> `publishing`.
-/// Retorna a tentativa apenas para quem venceu a corrida. Impede que duas
-/// instâncias publiquem o mesmo post no LinkedIn.
+/// Retorna a tentativa que ganhou a reserva local. Isso não garante publicação
+/// exactly-once no serviço externo.
 pub fn reserve_for_publish(id: i64) -> Result<Option<PublishAttempt>> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -429,12 +429,19 @@ const PUBLISH_STALE_AFTER_SECS: i64 = 120;
 fn publishing_recovery_metadata(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
-) -> Result<(Option<PostStatus>, Option<String>)> {
-    let (previous, attempt_at) = match tx.query_row(
-        "SELECT publish_previous_status, publish_attempt_at
+) -> Result<(Option<PostStatus>, Option<String>, Option<String>, Option<String>)> {
+    let (previous, attempt_at, token, scheduled_at) = match tx.query_row(
+        "SELECT publish_previous_status, publish_attempt_at, publish_attempt_token, scheduled_at
            FROM posts WHERE id = ?1 AND status = 'publishing'",
         [id],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        },
     ) {
         Ok(row) => row,
         Err(rusqlite::Error::QueryReturnedNoRows) => {
@@ -446,7 +453,7 @@ fn publishing_recovery_metadata(
         .as_deref()
         .and_then(PostStatus::parse)
         .filter(|s| s.is_open());
-    Ok((previous, attempt_at))
+    Ok((previous, attempt_at, token, scheduled_at))
 }
 
 /// Desfaz a reserva após falha definitiva da API (nada foi publicado). Só
@@ -495,23 +502,46 @@ pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
 /// pelo operador. O limite de idade é heurístico: uma instância suspensa pode
 /// retomar depois e publicar, embora não consiga alterar o estado local.
 pub fn reconcile_publish(id: i64) -> Result<PostStatus> {
-    reconcile_publish_with_fallback(id, None)
-}
-
-/// Recuperação manual de uma reserva legada ambígua. `fallback` é a decisão
-/// explícita do operador quando o estado ou o instante anterior não foi salvo.
-pub fn reconcile_publish_as(id: i64, fallback: PostStatus) -> Result<PostStatus> {
-    ensure!(fallback.is_open(), "o estado de recuperação deve ser draft ou scheduled");
-    reconcile_publish_with_fallback(id, Some(fallback))
-}
-
-fn reconcile_publish_with_fallback(
-    id: i64,
-    fallback: Option<PostStatus>,
-) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (saved_previous, attempt_at) = publishing_recovery_metadata(&tx, id)?;
+    let (previous, attempt_at, token, scheduled_at) = publishing_recovery_metadata(&tx, id)?;
+    let token = token.ok_or_else(|| {
+        anyhow::anyhow!("post #{id} é legado; use a recuperação explícita após conferir o LinkedIn")
+    })?;
+    let previous = previous.ok_or_else(|| {
+        anyhow::anyhow!("post #{id} não tem estado anterior válido para reconciliação normal")
+    })?;
+    let attempt_at = attempt_at
+        .and_then(|at| parse_ts(at).ok())
+        .ok_or_else(|| anyhow::anyhow!("post #{id} não tem timestamp válido para reconciliação normal"))?;
+    let elapsed = Utc::now().signed_duration_since(attempt_at);
+    ensure!(
+        elapsed.num_seconds() >= PUBLISH_STALE_AFTER_SECS,
+        "publicação do post #{id} pode ainda estar em andamento; confira o LinkedIn e aguarde antes de liberar"
+    );
+    let scheduled_at = validated_recovery_schedule(id, previous, scheduled_at, None)?;
+    finish_publish_recovery(&tx, id, Some(token), previous, scheduled_at)?;
+    tx.commit()?;
+    Ok(previous)
+}
+
+/// Recupera uma reserva legada apenas quando não há token de tentativa. Esse
+/// campo nulo identifica tentativas criadas antes da reserva tokenizada; um
+/// timestamp inválido sozinho nunca habilita o caminho de recuperação.
+pub fn recover_legacy_publish(
+    id: i64,
+    fallback: PostStatus,
+    new_scheduled_at: Option<DateTime<Utc>>,
+) -> Result<PostStatus> {
+    ensure!(fallback.is_open(), "o estado de recuperação deve ser draft ou scheduled");
+    let mut conn = connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (saved_previous, attempt_at, token, saved_schedule) =
+        publishing_recovery_metadata(&tx, id)?;
+    ensure!(
+        token.is_none(),
+        "post #{id} tem token de tentativa atual; recuperação legada não permitida"
+    );
     if let Some(attempt_at) = attempt_at.and_then(|s| parse_ts(s).ok()) {
         let elapsed = Utc::now().signed_duration_since(attempt_at);
         ensure!(
@@ -519,21 +549,64 @@ fn reconcile_publish_with_fallback(
             "publicação do post #{id} pode ainda estar em andamento; confira o LinkedIn e aguarde antes de liberar"
         );
     }
-    let previous = fallback.or(saved_previous).ok_or_else(|| {
-        anyhow::anyhow!(
-            "post #{id} tem dados de publicação legados ambíguos; confira o LinkedIn e escolha explicitamente draft ou scheduled para recuperar"
-        )
-    })?;
-    let changed = tx.execute(
-        "UPDATE posts SET status = ?1, publish_previous_status = NULL,
-                          publish_attempt_at = NULL, publish_attempt_token = NULL,
-                          updated_at = ?2
-         WHERE id = ?3 AND status = 'publishing'",
-        params![previous.as_str(), Utc::now().to_rfc3339(), id],
+    let previous = saved_previous.unwrap_or(fallback);
+    let scheduled_at = validated_recovery_schedule(
+        id,
+        previous,
+        saved_schedule,
+        new_scheduled_at,
     )?;
-    ensure!(changed > 0, "post #{id} não está reservado para publicação");
+    finish_publish_recovery(&tx, id, token, previous, scheduled_at)?;
     tx.commit()?;
     Ok(previous)
+}
+
+fn validated_recovery_schedule(
+    id: i64,
+    previous: PostStatus,
+    saved_schedule: Option<String>,
+    new_schedule: Option<DateTime<Utc>>,
+) -> Result<Option<String>> {
+    if previous == PostStatus::Draft {
+        return Ok(None);
+    }
+    let scheduled_at = saved_schedule
+        .and_then(|value| parse_ts(value).ok())
+        .or(new_schedule)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "post #{id} será recuperado como scheduled, mas não tem scheduled_at válido; informe nova data ou recupere como draft"
+            )
+        })?;
+    Ok(Some(scheduled_at.to_rfc3339()))
+}
+
+fn finish_publish_recovery(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    token: Option<String>,
+    previous: PostStatus,
+    scheduled_at: Option<String>,
+) -> Result<()> {
+    let changed = if let Some(token) = token {
+        tx.execute(
+            "UPDATE posts SET status = ?1, scheduled_at = ?2,
+                              publish_previous_status = NULL, publish_attempt_at = NULL,
+                              publish_attempt_token = NULL, updated_at = ?3
+             WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token = ?5",
+            params![previous.as_str(), scheduled_at, Utc::now().to_rfc3339(), id, token],
+        )?
+    } else {
+        tx.execute(
+        "UPDATE posts SET status = ?1, publish_previous_status = NULL,
+                          scheduled_at = ?2, publish_attempt_at = NULL,
+                          publish_attempt_token = NULL, updated_at = ?3
+         WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token IS NULL",
+            params![previous.as_str(), scheduled_at, Utc::now().to_rfc3339(), id],
+        )?
+    };
+    ensure!(changed > 0, "post #{id} não está reservado para publicação");
+    Ok(())
 }
 
 /// Remove um post localmente. Posts em `publishing` não podem ser excluídos:
@@ -750,6 +823,170 @@ mod tests {
             params![at, id],
         )
         .unwrap();
+    }
+
+    fn set_legacy_metadata(
+        id: i64,
+        previous: Option<&str>,
+        attempt_at: Option<&str>,
+        token: Option<&str>,
+        scheduled_at: Option<&str>,
+    ) {
+        let conn = connect().unwrap();
+        conn.execute(
+            "UPDATE posts SET status = 'publishing', publish_previous_status = ?1,
+                              publish_attempt_at = ?2, publish_attempt_token = ?3,
+                              scheduled_at = ?4 WHERE id = ?5",
+            params![previous, attempt_at, token, scheduled_at, id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_recovery_prefers_saved_scheduled_state_over_draft_fallback() {
+        let _db = TestDb::new("db_legacy_prefers_scheduled");
+        let id = insert_post("legado").unwrap();
+        let at = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        let stale = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        set_legacy_metadata(id, Some("scheduled"), Some(&stale), None, Some(&at));
+
+        assert_eq!(
+            recover_legacy_publish(id, PostStatus::Draft, None).unwrap(),
+            PostStatus::Scheduled
+        );
+        let post = get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Scheduled);
+        assert_eq!(post.scheduled_at, Some(parse_ts(at).unwrap()));
+    }
+
+    #[test]
+    fn legacy_recovery_prefers_saved_draft_state_over_scheduled_fallback() {
+        let _db = TestDb::new("db_legacy_prefers_draft");
+        let id = insert_post("legado").unwrap();
+        let at = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        set_legacy_metadata(id, Some("draft"), None, None, Some(&at));
+
+        assert_eq!(
+            recover_legacy_publish(id, PostStatus::Scheduled, None).unwrap(),
+            PostStatus::Draft
+        );
+        let post = get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Draft);
+        assert!(post.scheduled_at.is_none());
+    }
+
+    #[test]
+    fn legacy_recovery_uses_fallback_when_previous_state_is_missing() {
+        let _db = TestDb::new("db_legacy_missing_previous");
+        let id = insert_post("legado").unwrap();
+        set_legacy_metadata(id, None, None, None, None);
+
+        assert_eq!(
+            recover_legacy_publish(id, PostStatus::Draft, None).unwrap(),
+            PostStatus::Draft
+        );
+        assert_eq!(get_post(id).unwrap().unwrap().status, PostStatus::Draft);
+    }
+
+    #[test]
+    fn legacy_recovery_uses_fallback_when_previous_state_is_invalid() {
+        let _db = TestDb::new("db_legacy_invalid_previous");
+        let id = insert_post("legado").unwrap();
+        set_legacy_metadata(id, Some("posted"), None, None, None);
+
+        assert_eq!(
+            recover_legacy_publish(id, PostStatus::Draft, None).unwrap(),
+            PostStatus::Draft
+        );
+    }
+
+    #[test]
+    fn normal_reconciliation_rejects_missing_timestamp() {
+        let _db = TestDb::new("db_reconcile_missing_timestamp");
+        let id = insert_post("atual").unwrap();
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let conn = connect().unwrap();
+        conn.execute(
+            "UPDATE posts SET publish_attempt_at = NULL WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+
+        assert!(reconcile_publish(id).is_err());
+        assert!(recover_legacy_publish(id, PostStatus::Draft, None).is_err());
+        assert!(publish_attempt_is_current(id, &attempt.token).unwrap());
+    }
+
+    #[test]
+    fn normal_reconciliation_rejects_invalid_timestamp() {
+        let _db = TestDb::new("db_reconcile_invalid_timestamp");
+        let id = insert_post("atual").unwrap();
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let conn = connect().unwrap();
+        conn.execute(
+            "UPDATE posts SET publish_attempt_at = 'not-a-timestamp' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+
+        assert!(reconcile_publish(id).is_err());
+        assert!(recover_legacy_publish(id, PostStatus::Draft, None).is_err());
+        assert!(publish_attempt_is_current(id, &attempt.token).unwrap());
+    }
+
+    #[test]
+    fn normal_reconciliation_rejects_recent_tokenized_attempt() {
+        let _db = TestDb::new("db_reconcile_recent_token");
+        let id = insert_post("atual").unwrap();
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+
+        assert!(reconcile_publish(id).is_err());
+        assert!(publish_attempt_is_current(id, &attempt.token).unwrap());
+    }
+
+    #[test]
+    fn legacy_recovery_rejects_current_token_even_with_invalid_timestamp() {
+        let _db = TestDb::new("db_legacy_rejects_current");
+        let id = insert_post("atual").unwrap();
+        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let conn = connect().unwrap();
+        conn.execute(
+            "UPDATE posts SET publish_attempt_at = 'not-a-timestamp' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+
+        assert!(recover_legacy_publish(id, PostStatus::Draft, None).is_err());
+        assert!(publish_attempt_is_current(id, &attempt.token).unwrap());
+    }
+
+    #[test]
+    fn legacy_scheduled_recovery_requires_valid_existing_or_new_date() {
+        let _db = TestDb::new("db_legacy_scheduled_no_date");
+        let id = insert_post("legado").unwrap();
+        set_legacy_metadata(id, None, None, None, None);
+
+        assert!(recover_legacy_publish(id, PostStatus::Scheduled, None).is_err());
+        assert_eq!(
+            get_post(id).unwrap().unwrap().status,
+            PostStatus::Publishing
+        );
+    }
+
+    #[test]
+    fn legacy_scheduled_recovery_stores_explicit_new_date() {
+        let _db = TestDb::new("db_legacy_scheduled_new_date");
+        let id = insert_post("legado").unwrap();
+        set_legacy_metadata(id, None, None, None, None);
+        let scheduled_at = Utc::now() + chrono::Duration::hours(1);
+
+        assert_eq!(
+            recover_legacy_publish(id, PostStatus::Scheduled, Some(scheduled_at)).unwrap(),
+            PostStatus::Scheduled
+        );
+        let post = get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Scheduled);
+        assert_eq!(post.scheduled_at, Some(scheduled_at));
     }
 
     #[test]

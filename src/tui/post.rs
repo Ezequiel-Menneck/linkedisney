@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
@@ -28,6 +28,7 @@ pub struct PostApp {
     list: ListState,
     status: String,
     scheduling: Option<String>,
+    legacy_recovery_schedule: Option<i64>,
     confirming_action: Option<(i64, &'static str)>,
     detail: Option<Post>,
     editor: Option<(i64, String)>,
@@ -45,6 +46,7 @@ impl PostApp {
             list: ListState::default(),
             status: String::new(),
             scheduling: None,
+            legacy_recovery_schedule: None,
             confirming_action: None,
             detail: None,
             editor: None,
@@ -123,7 +125,7 @@ impl PostApp {
             match k.code {
                 KeyCode::Esc => self.editor_confirm = true,
                 KeyCode::Enter => {
-                    if text.len() >= 2000 {
+                    if text.chars().count() >= 2000 {
                         super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
                     } else {
                         text.push('\n');
@@ -132,7 +134,13 @@ impl PostApp {
                 KeyCode::Backspace => {
                     text.pop();
                 }
-                KeyCode::Char(c) => text.push(c),
+                KeyCode::Char(c) => {
+                    if text.chars().count() < 2000 {
+                        text.push(c);
+                    } else {
+                        super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
+                    }
+                }
                 _ => {}
             }
             return Ok(Flow::Continue);
@@ -142,9 +150,16 @@ impl PostApp {
                 KeyCode::Enter => {
                     let input = dt_input.clone();
                     self.scheduling = None;
-                    self.do_schedule(&input)?;
+                    if let Some(id) = self.legacy_recovery_schedule.take() {
+                        self.recover_legacy_schedule(id, &input)?;
+                    } else {
+                        self.do_schedule(&input)?;
+                    }
                 }
-                KeyCode::Esc => self.scheduling = None,
+                KeyCode::Esc => {
+                    self.scheduling = None;
+                    self.legacy_recovery_schedule = None;
+                }
                 KeyCode::Backspace => {
                     dt_input.pop();
                 }
@@ -180,22 +195,26 @@ impl PostApp {
                         }
                         self.reload();
                     } else if action == "release_draft" || action == "release_scheduled" {
-                        let fallback = if action == "release_draft" {
-                            PostStatus::Draft
+                        if action == "release_scheduled" {
+                            self.legacy_recovery_schedule = Some(id);
+                            self.scheduling = Some(String::new());
                         } else {
-                            PostStatus::Scheduled
-                        };
-                        match crate::db::reconcile_publish_as(id, fallback) {
-                            Ok(previous) => super::toast_set(
-                                &mut self.toast,
-                                format!("#{id} recuperado como {previous}"),
-                            ),
-                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                            match crate::db::recover_legacy_publish(
+                                id,
+                                PostStatus::Draft,
+                                None,
+                            ) {
+                                Ok(previous) => super::toast_set(
+                                    &mut self.toast,
+                                    format!("#{id} recuperado como {previous}"),
+                                ),
+                                Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                            }
+                            if from_detail {
+                                self.detail = None;
+                            }
+                            self.reload();
                         }
-                        if from_detail {
-                            self.detail = None;
-                        }
-                        self.reload();
                     } else {
                         match crate::db::delete_post(id) {
                             Ok(()) => {
@@ -462,7 +481,7 @@ impl PostApp {
                 Ok(()) => super::toast_set(&mut self.toast, format!("post #{id} publicado!")),
                 Err(e) => {
                     // LinkedIn confirmou, mas o banco falhou. Mantemos a reserva
-                    // para impedir republicação; não fazemos retry automático.
+                    // local e não fazemos retry automático.
                     crate::log::error(&format!(
                         "post #{id} publicado no LinkedIn, mas falhou ao salvar localmente: {e:#}"
                     ));
@@ -483,8 +502,8 @@ impl PostApp {
                 self.status = format!("erro: {e}");
             }
             Err(e) => {
-                // Resultado incerto (timeout/5xx): não libera a reserva para
-                // evitar publicação duplicada. O usuário deve conferir o LinkedIn.
+                // Resultado incerto (timeout/5xx): preserva a reserva local e
+                // não faz retry automático. Não há exactly-once externo.
                 crate::log::error(&format!(
                     "resultado incerto ao publicar post #{id}: {e:#} — reserva mantida"
                 ));
@@ -498,11 +517,7 @@ impl PostApp {
 
     fn do_schedule(&mut self, input: &str) -> Result<()> {
         let Some(id) = self.selected_id() else { return Ok(()); };
-        let ndt = NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M").ok();
-        let Some(dt) = ndt
-            .and_then(|ndt| Local.from_local_datetime(&ndt).single())
-            .map(|dt| dt.with_timezone(&Utc))
-        else {
+        let Some(dt) = parse_schedule_input(input) else {
             super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
             return Ok(());
         };
@@ -512,6 +527,22 @@ impl PostApp {
                 dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
             )),
             Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+        }
+        self.reload();
+        Ok(())
+    }
+
+    fn recover_legacy_schedule(&mut self, id: i64, input: &str) -> Result<()> {
+        let Some(dt) = parse_schedule_input(input) else {
+            super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
+            return Ok(());
+        };
+        match crate::db::recover_legacy_publish(id, PostStatus::Scheduled, Some(dt)) {
+            Ok(previous) => {
+                super::toast_set(&mut self.toast, format!("#{id} recuperado como {previous}"));
+                self.detail = None;
+            }
+            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
         }
         self.reload();
         Ok(())
@@ -590,14 +621,24 @@ impl PostApp {
 
         // modais sempre por cima do detalhe/editor
         if let Some(input) = &self.scheduling {
-            let rect = super::centered(area, 52, 3);
-            let block = Block::default().borders(Borders::ALL).title(" agendar: AAAA-MM-DD HH:MM ").style(Style::default().fg(FOCUS));
+            let caret = if super::blink_on() { "│" } else { "" };
+            let prompt = "AAAA-MM-DD HH:MM";
+            let input_line = format!("{input}{caret}");
+            let rect = modal_rect(area, &[prompt, &input_line], 52);
+            let block = Block::default().borders(Borders::ALL).title(" agendar ").style(Style::default().fg(FOCUS));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
-            let caret = if super::blink_on() { "│" } else { "" };
-            f.render_widget(Paragraph::new(format!("{input}{caret}")), inner);
-            cursor = Some((inner.x + input.chars().count() as u16, inner.y));
+            f.render_widget(
+                Paragraph::new(vec![Line::from(prompt), Line::from(input_line)])
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
+            let (dy, dx) = super::wrapped_end(input, inner.width as usize);
+            cursor = Some((
+                inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
+                inner.y + modal_line_rows(prompt, inner.width as usize) as u16 + dy as u16,
+            ));
         }
         if let Some((id, action)) = &self.confirming_action {
             let msg = match *action {
@@ -611,21 +652,21 @@ impl PostApp {
                     "# recuperar #{id} como rascunho? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: sim · outra: cancelar"
                 ),
                 "release_scheduled" => format!(
-                    "# recuperar #{id} como agendado? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: sim · outra: cancelar"
+                    "# recuperar #{id} como agendado? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: informar data · outra: cancelar"
                 ),
                 _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
-            let rect = super::centered(area, msg.chars().count() as u16 + 4, 3);
+            let rect = modal_rect(area, &[&msg], 64);
             let block = Block::default().borders(Borders::ALL).style(Style::default().fg(FOCUS));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
-            f.render_widget(Paragraph::new(msg), inner);
+            f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), inner);
         }
         if self.editor_confirm {
             let msg_1 = "Alterações não salvas — o que fazer?";
             let msg_2 = "S: salvar alterações   ·   N: descartar   ·   Esc: continuar editando";
-            let rect = super::centered(area, msg_2.chars().count() as u16 + 2, 4);
+            let rect = modal_rect(area, &[msg_1, msg_2], 64);
             let block = Block::default().borders(Borders::ALL).style(Style::default().bg(FOCUS).fg(Color::Black));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
@@ -634,7 +675,7 @@ impl PostApp {
                 Paragraph::new(vec![
                     Line::from(msg_1).style(Style::default().bg(FOCUS).fg(Color::Black).add_modifier(Modifier::BOLD)),
                     Line::from(msg_2).style(Style::default().bg(FOCUS).fg(Color::Black)),
-                ]),
+                ]).wrap(Wrap { trim: true }),
                 inner,
             );
             cursor = None;
@@ -663,7 +704,7 @@ impl PostApp {
         let rect = super::centered(area, area.width.saturating_sub(10), area.height.saturating_sub(6));
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" editando post ##{id} — Esc: salvar/descartar · Enter: nova linha · {}/2000 chars ", text.len()))
+            .title(format!(" editando post ##{id} — Esc: salvar/descartar · Enter: nova linha · {}/2000 chars ", text.chars().count()))
             .style(Style::default().fg(FOCUS).add_modifier(Modifier::BOLD));
         let inner = block.inner(rect);
         f.render_widget(Clear, rect);
@@ -679,6 +720,29 @@ impl PostApp {
             inner.y + (dy as u16).min(inner.height.saturating_sub(1)),
         ))
     }
+}
+
+fn parse_schedule_input(input: &str) -> Option<DateTime<Utc>> {
+    NaiveDateTime::parse_from_str(input.trim(), "%Y-%m-%d %H:%M")
+        .ok()
+        .and_then(|ndt| Local.from_local_datetime(&ndt).single())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn modal_rect(area: Rect, lines: &[&str], max_width: u16) -> Rect {
+    let width = area.width.min(max_width);
+    let content_width = width.saturating_sub(2).max(1) as usize;
+    let wrapped_rows = lines
+        .iter()
+        .flat_map(|line| line.split('\n'))
+        .map(|line| modal_line_rows(line, content_width))
+        .sum::<usize>();
+    let height = ((wrapped_rows + 2).min(area.height as usize)) as u16;
+    super::centered(area, width, height)
+}
+
+fn modal_line_rows(line: &str, width: usize) -> usize {
+    line.chars().count().max(1).div_ceil(width.max(1))
 }
 
 /// Data exibida na lista: publicados mostram a data real de publicação;
@@ -758,6 +822,36 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn modal_rect_fits_small_terminal_and_wraps_content() {
+        let area = Rect::new(0, 0, 24, 8);
+        let msg = "texto comprido para validar a quebra do modal em terminais estreitos";
+        let rect = modal_rect(area, &[msg], 64);
+        assert!(rect.width <= area.width);
+        assert!(rect.height <= area.height);
+        assert!(rect.width >= 3);
+        assert!(rect.height > 3);
+    }
+
+    #[test]
+    fn editor_counts_unicode_characters_instead_of_utf8_bytes() {
+        let _db = TestDb::new("post_editor_unicode");
+        let id = db::insert_post("rascunho").unwrap();
+        let mut app = PostApp::new();
+        app.editor = Some((id, "é".repeat(1999)));
+
+        app.handle_event(key(KeyCode::Char('a'))).unwrap();
+        let (_, content) = app.editor.as_ref().unwrap();
+        assert_eq!(content.chars().count(), 2000);
+        assert!(content.len() > 2000);
+
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        app.handle_event(key(KeyCode::Char('b'))).unwrap();
+        let (_, content) = app.editor.as_ref().unwrap();
+        assert_eq!(content.chars().count(), 2000);
+        assert!(!content.ends_with('\n'));
     }
 
     fn publish(id: i64, external_id: &str) {
