@@ -112,11 +112,24 @@ impl GenerateApp {
                     let post = sel_state.selected().and_then(|i| posts.get(i)).cloned();
                     if let Some(p) = post {
                         self.history.push(("assistant".into(), p.content.clone()));
-                        self.draft_id = Some(p.id);
-                        super::toast_set(
-                            &mut self.toast,
-                            format!("rascunho #{0} carregado — peça ajustes à IA", p.id),
-                        );
+                        if p.status == "posted" {
+                            // Reutilizar um publicado nunca sobrescreve o original:
+                            // salvar cria um novo rascunho com o texto ajustado.
+                            self.draft_id = None;
+                            super::toast_set(
+                                &mut self.toast,
+                                format!(
+                                    "post publicado #{0} carregado — salvar cria um novo rascunho",
+                                    p.id
+                                ),
+                            );
+                        } else {
+                            self.draft_id = Some(p.id);
+                            super::toast_set(
+                                &mut self.toast,
+                                format!("rascunho #{0} carregado — peça ajustes à IA", p.id),
+                            );
+                        }
                     }
                     self.picker = None;
                 }
@@ -472,5 +485,82 @@ impl GenerateApp {
             cursor = None;
         }
         cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::db::test_support::TestDb;
+    use chrono::Duration;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn reusing_posted_creates_new_draft_and_preserves_original() {
+        let _db = TestDb::new("generate_reuse");
+
+        let original_id = db::insert_post("texto publicado original").unwrap();
+        db::schedule_post(original_id, chrono::Utc::now() + Duration::hours(2)).unwrap();
+        db::mark_posted(original_id, "urn:li:share:123").unwrap();
+        let original = db::get_post(original_id).unwrap().unwrap();
+
+        let mut app = GenerateApp::new();
+        app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.picker.is_some());
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.picker.is_none());
+        assert_eq!(
+            app.draft_id, None,
+            "publicado não deve ser o alvo da edição"
+        );
+
+        app.history
+            .push(("assistant".into(), "texto reescrito pela IA".into()));
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+
+        let new_id = app.draft_id.expect("salvar deve criar um novo rascunho");
+        assert_ne!(new_id, original_id);
+
+        let new_post = db::get_post(new_id).unwrap().unwrap();
+        assert_eq!(new_post.status, "draft");
+        assert_eq!(new_post.content, "texto reescrito pela IA");
+        assert!(new_post.linkedin_post_id.is_none());
+
+        let after = db::get_post(original_id).unwrap().unwrap();
+        assert_eq!(after.content, "texto publicado original");
+        assert_eq!(after.status, "posted");
+        assert_eq!(after.linkedin_post_id, original.linkedin_post_id);
+        assert_eq!(after.posted_at, original.posted_at);
+    }
+
+    #[test]
+    fn reusing_draft_updates_the_same_post() {
+        let _db = TestDb::new("generate_draft");
+        let id = db::insert_post("rascunho original").unwrap();
+
+        let mut app = GenerateApp::new();
+        app.handle_event(key(KeyCode::Char('o'), KeyModifiers::CONTROL))
+            .unwrap();
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.draft_id, Some(id));
+
+        app.history
+            .push(("assistant".into(), "rascunho ajustado".into()));
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, "draft");
+        assert_eq!(post.content, "rascunho ajustado");
+        assert_eq!(db::list_posts(&["draft"]).unwrap().len(), 1);
     }
 }

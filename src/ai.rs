@@ -376,6 +376,7 @@ mod tests {
             status: status.into(),
             scheduled_at: None,
             posted_at: None,
+            linkedin_post_id: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

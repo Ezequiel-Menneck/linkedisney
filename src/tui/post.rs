@@ -98,9 +98,13 @@ impl PostApp {
             match k.code {
                 KeyCode::Char('s') => {
                     if let Some((id, text)) = self.editor.clone() {
-                        crate::db::update_post_content(id, &text)?;
-                        super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
-                        self.reload();
+                        match crate::db::update_post_content(id, &text) {
+                            Ok(()) => {
+                                super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
+                                self.reload();
+                            }
+                            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+                        }
                     }
                     self.editor = None;
                     self.editor_confirm = false;
@@ -176,13 +180,24 @@ impl PostApp {
                 KeyCode::Esc | KeyCode::Char('q') => self.detail = None,
                 KeyCode::Char('p') => {
                     if let Some(d) = self.detail.clone() {
-                        self.confirming_action = Some((d.id, "post"));
+                        if d.can_publish() {
+                            self.confirming_action = Some((d.id, "post"));
+                        } else {
+                            super::toast_set(
+                                &mut self.toast,
+                                "post já publicado — não pode publicar de novo",
+                            );
+                        }
                     }
                 }
                 KeyCode::Char('e') => {
                     if let Some(d) = self.detail.clone() {
-                        self.editor = Some((d.id, d.content.clone()));
-                        self.detail = None;
+                        if d.can_edit() {
+                            self.editor = Some((d.id, d.content.clone()));
+                            self.detail = None;
+                        } else {
+                            super::toast_set(&mut self.toast, "post publicado não pode ser editado");
+                        }
                     }
                 }
                 KeyCode::Char('c') => {
@@ -231,18 +246,36 @@ impl PostApp {
                 self.detail = self.list.selected().and_then(|i| self.posts.get(i)).cloned();
             }
             KeyCode::Char('p') => {
-                if let Some(id) = self.selected_id() {
-                    self.confirming_action = Some((id, "post"));
+                if let Some(p) = self.selected_post() {
+                    if p.can_publish() {
+                        self.confirming_action = Some((p.id, "post"));
+                    } else {
+                        super::toast_set(
+                            &mut self.toast,
+                            "post já publicado — não pode publicar de novo",
+                        );
+                    }
                 }
             }
             KeyCode::Char('s') => {
-                if self.selected_id().is_some() {
-                    self.scheduling = Some(String::new());
+                if let Some(p) = self.selected_post() {
+                    if p.can_schedule() {
+                        self.scheduling = Some(String::new());
+                    } else {
+                        super::toast_set(
+                            &mut self.toast,
+                            "post já publicado — não pode ser agendado",
+                        );
+                    }
                 }
             }
             KeyCode::Char('e') => {
                 if let Some(p) = self.selected_post() {
-                    self.editor = Some((p.id, p.content.clone()));
+                    if p.can_edit() {
+                        self.editor = Some((p.id, p.content.clone()));
+                    } else {
+                        super::toast_set(&mut self.toast, "post publicado não pode ser editado");
+                    }
                 }
             }
             KeyCode::Char('d') => {
@@ -251,10 +284,24 @@ impl PostApp {
                 }
             }
             KeyCode::Char('u') => {
-                if let Some(id) = self.selected_id() {
-                    crate::db::update_post_status_raw(id, "draft")?;
-                    super::toast_set(&mut self.toast, format!("#{id} voltou para rascunho"));
-                    self.reload();
+                if let Some(p) = self.selected_post() {
+                    if p.can_revert() {
+                        match crate::db::update_post_status_raw(p.id, "draft") {
+                            Ok(()) => {
+                                super::toast_set(
+                                    &mut self.toast,
+                                    format!("#{} voltou para rascunho", p.id),
+                                );
+                                self.reload();
+                            }
+                            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+                        }
+                    } else {
+                        super::toast_set(
+                            &mut self.toast,
+                            "só posts agendados voltam para rascunho",
+                        );
+                    }
                 }
             }
             _ => {}
@@ -293,10 +340,10 @@ impl PostApp {
         super::toast_set(&mut self.toast, "postando...");
         let cfg = self.cfg.clone();
         match super::block_on(crate::linkedin::create_text_post(&cfg, &content)) {
-            Ok(ext) => {
-                crate::db::mark_posted(id, &ext)?;
-                super::toast_set(&mut self.toast, format!("post #{id} publicado!"));
-            }
+            Ok(ext) => match crate::db::mark_posted(id, &ext) {
+                Ok(()) => super::toast_set(&mut self.toast, format!("post #{id} publicado!")),
+                Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+            },
             Err(e) => self.status = format!("erro: {e}"),
         }
         self.reload();
@@ -313,11 +360,13 @@ impl PostApp {
             super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
             return Ok(());
         };
-        crate::db::schedule_post(id, dt)?;
-        super::toast_set(&mut self.toast, format!(
-            "post #{id} agendado para {}",
-            dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
-        ));
+        match crate::db::schedule_post(id, dt) {
+            Ok(()) => super::toast_set(&mut self.toast, format!(
+                "post #{id} agendado para {}",
+                dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
+            )),
+            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+        }
         self.reload();
         Ok(())
     }
@@ -349,23 +398,14 @@ impl PostApp {
             .map(|p| {
                 use ratatui::text::Span;
                 let first = p.content.lines().next().unwrap_or("").chars().take(56).collect::<String>();
-                let meta_style = if p.scheduled_at.is_some() {
-                    Style::default().fg(super::POSITIVE)
-                } else if p.posted_at.is_some() {
-                    Style::default().fg(super::ACCENT)
-                } else {
-                    Style::default().fg(Color::Reset)
-                };
                 let status_tag = match p.status.as_str() {
                     "scheduled" => Span::styled(format!("{:<9}", "[agendada]"), Style::default().fg(super::POSITIVE)),
                     "posted" => Span::styled(format!("{:<9}", "[postado]"), Style::default().fg(super::ACCENT)),
                     _ => Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS)),
                 };
-                let meta = match (&p.scheduled_at, &p.posted_at) {
-                    (Some(d), _) => format!(" → {}", d.with_timezone(&Local).format("%d/%m %H:%M")),
-                    (None, Some(d)) => format!(" ✓ {}", d.with_timezone(&Local).format("%d/%m %H:%M")),
-                    _ => String::new(),
-                };
+                let (meta, meta_style) = post_meta(p).unwrap_or_else(|| {
+                    (String::new(), Style::default().fg(Color::Reset))
+                });
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<4}", format!("#{}", p.id)), Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
                     status_tag,
@@ -382,21 +422,12 @@ impl PostApp {
             &mut self.list,
         );
         let status = if self.status.is_empty() {
-            super::help_line(&[
-                ("↑/↓", "navegar"),
-                ("Enter", "detalhar (C copia)"),
-                ("P", "postar"),
-                ("S", "agendar"),
-                ("E", "editar"),
-                ("D", "excluir"),
-                ("U", "voltar p/ rascunho"),
-                ("Tab", "filtro"),
-            ])
+            list_help(self.filter)
         } else {
             format!("{}  |  Tab: filtro · Esc: sair", self.status)
         };
-        if self.detail.is_some() {
-            f.render_widget(Paragraph::new(super::help_line(&[("C", "copiar"), ("P", "postar"), ("E", "editar"), ("Esc", "fechar detalhe")])), chunks[2]);
+        if let Some(post) = &self.detail {
+            f.render_widget(Paragraph::new(detail_help(&post.status)), chunks[2]);
         } else {
             f.render_widget(Paragraph::new(status), chunks[2]);
         }
@@ -493,7 +524,184 @@ impl PostApp {
     }
 }
 
-#[allow(dead_code)]
-fn unused(d: DateTime<Utc>) -> DateTime<Utc> {
-    d
+/// Data exibida na lista: publicados mostram a data real de publicação;
+/// agendados mostram a data agendada. A data agendada nunca se sobrepõe à real.
+fn post_meta(post: &Post) -> Option<(String, Style)> {
+    let fmt = |d: &DateTime<Utc>| d.with_timezone(&Local).format("%d/%m %H:%M").to_string();
+    match post.status.as_str() {
+        "posted" => post
+            .posted_at
+            .as_ref()
+            .map(|d| (format!(" ✓ {}", fmt(d)), Style::default().fg(super::ACCENT))),
+        "scheduled" => post
+            .scheduled_at
+            .as_ref()
+            .map(|d| (format!(" → {}", fmt(d)), Style::default().fg(super::POSITIVE))),
+        _ => None,
+    }
+}
+
+fn list_help(filter: Filter) -> String {
+    match filter {
+        Filter::Ready => super::help_line(&[
+            ("↑/↓", "navegar"),
+            ("Enter", "detalhar (C copia)"),
+            ("P", "postar"),
+            ("S", "agendar"),
+            ("E", "editar"),
+            ("D", "excluir"),
+            ("Tab", "filtro"),
+        ]),
+        Filter::Scheduled => super::help_line(&[
+            ("↑/↓", "navegar"),
+            ("Enter", "detalhar (C copia)"),
+            ("P", "postar"),
+            ("S", "reagendar"),
+            ("E", "editar"),
+            ("D", "excluir"),
+            ("U", "voltar p/ rascunho"),
+            ("Tab", "filtro"),
+        ]),
+        Filter::Posted => super::help_line(&[
+            ("↑/↓", "navegar"),
+            ("Enter", "detalhar (C copia)"),
+            ("D", "excluir"),
+            ("Tab", "filtro"),
+        ]),
+    }
+}
+
+fn detail_help(status: &str) -> String {
+    match status {
+        "posted" => super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")]),
+        _ => super::help_line(&[
+            ("C", "copiar"),
+            ("P", "postar"),
+            ("E", "editar"),
+            ("Esc", "fechar detalhe"),
+        ]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use crate::db::test_support::TestDb;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn posted_post(id: i64) -> Post {
+        Post {
+            id,
+            content: "publicado".into(),
+            status: "posted".into(),
+            scheduled_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            posted_at: Some(Utc::now()),
+            linkedin_post_id: Some("urn:li:share:1".into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn posted_meta_prefers_posted_date_over_scheduled() {
+        let post = posted_post(1);
+        let (meta, _) = post_meta(&post).expect("deve mostrar data");
+        assert!(meta.starts_with(" ✓"), "esperava data real de publicação: {meta}");
+        assert!(!meta.contains('→'));
+    }
+
+    #[test]
+    fn posted_shortcuts_are_restricted() {
+        let _db = TestDb::new("post_posted_shortcuts");
+
+        let id = db::insert_post("publicado").unwrap();
+        db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        db::mark_posted(id, "urn:li:share:9").unwrap();
+
+        let mut app = PostApp::new();
+        app.filter = Filter::Posted;
+        app.reload();
+        app.list.select(Some(0));
+
+        for c in ['p', 's', 'e', 'u'] {
+            app.handle_event(key(KeyCode::Char(c))).unwrap();
+            assert!(app.confirming_action.is_none(), "{c} abriu confirmação");
+            assert!(app.scheduling.is_none(), "{c} abriu agendamento");
+            assert!(app.editor.is_none(), "{c} abriu editor");
+        }
+
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, "posted");
+        assert!(post.scheduled_at.is_none());
+    }
+
+    #[test]
+    fn posted_detail_shortcuts_are_restricted() {
+        let _db = TestDb::new("post_posted_detail");
+
+        let id = db::insert_post("publicado").unwrap();
+        db::mark_posted(id, "urn:li:share:3").unwrap();
+
+        let mut app = PostApp::new();
+        app.filter = Filter::Posted;
+        app.reload();
+        app.list.select(Some(0));
+
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        assert!(app.detail.is_some());
+
+        for c in ['p', 'e'] {
+            app.handle_event(key(KeyCode::Char(c))).unwrap();
+            assert!(app.confirming_action.is_none(), "{c} abriu confirmação");
+            assert!(app.editor.is_none(), "{c} abriu editor");
+            assert!(app.detail.is_some(), "{c} fechou o detalhe");
+        }
+    }
+
+    #[test]
+    fn scheduled_shortcuts_revert_to_draft() {
+        let _db = TestDb::new("post_scheduled_shortcuts");
+
+        let id = db::insert_post("agendado").unwrap();
+        db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+
+        let mut app = PostApp::new();
+        app.filter = Filter::Scheduled;
+        app.reload();
+        app.list.select(Some(0));
+
+        app.handle_event(key(KeyCode::Char('u'))).unwrap();
+
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, "draft");
+        assert!(post.scheduled_at.is_none());
+    }
+
+    #[test]
+    fn draft_shortcuts_open_expected_flows() {
+        let _db = TestDb::new("post_draft_shortcuts");
+
+        let id = db::insert_post("rascunho").unwrap();
+
+        let mut app = PostApp::new();
+        app.filter = Filter::Ready;
+        app.reload();
+        app.list.select(Some(0));
+
+        app.handle_event(key(KeyCode::Char('p'))).unwrap();
+        assert_eq!(app.confirming_action, Some((id, "post")));
+        app.confirming_action = None;
+
+        app.handle_event(key(KeyCode::Char('s'))).unwrap();
+        assert!(app.scheduling.is_some());
+        app.scheduling = None;
+
+        app.handle_event(key(KeyCode::Char('e'))).unwrap();
+        assert!(app.editor.as_ref().is_some_and(|(eid, _)| *eid == id));
+    }
 }

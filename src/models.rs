@@ -119,6 +119,33 @@ pub struct Post {
     pub status: String,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub posted_at: Option<DateTime<Utc>>,
+    /// ID do post no LinkedIn (preenchido quando publicado).
+    #[allow(dead_code)]
+    pub linkedin_post_id: Option<String>,
+    #[allow(dead_code)]
     pub created_at: DateTime<Utc>,
+    #[allow(dead_code)]
     pub updated_at: DateTime<Utc>,
+}
+
+impl Post {
+    /// Rascunhos e agendados ainda podem ser editados; publicados não.
+    pub fn can_edit(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "scheduled")
+    }
+
+    /// Só dá para (re)agendar o que ainda não foi publicado.
+    pub fn can_schedule(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "scheduled")
+    }
+
+    /// Só dá para publicar o que ainda não foi publicado.
+    pub fn can_publish(&self) -> bool {
+        matches!(self.status.as_str(), "draft" | "scheduled")
+    }
+
+    /// Apenas agendados voltam para rascunho (limpando o agendamento).
+    pub fn can_revert(&self) -> bool {
+        self.status == "scheduled"
+    }
 }
