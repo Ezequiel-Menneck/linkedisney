@@ -165,9 +165,33 @@ impl PostApp {
                         if from_detail {
                             self.detail = None; // conteúdo mudou de status; reabre na lista
                         }
+                    } else if action == "release" {
+                        // Reconciliação: devolve um post preso em `publishing`
+                        // ao status anterior, sem republicar.
+                        let previous = self
+                            .posts
+                            .iter()
+                            .find(|p| p.id == id)
+                            .and_then(|p| p.publish_previous_status)
+                            .unwrap_or(PostStatus::Draft);
+                        match crate::db::release_publish(id, previous) {
+                            Ok(()) => super::toast_set(
+                                &mut self.toast,
+                                format!("#{id} liberado para {previous}"),
+                            ),
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                        }
+                        if from_detail {
+                            self.detail = None;
+                        }
+                        self.reload();
                     } else {
-                        crate::db::delete_post(id)?;
-                        super::toast_set(&mut self.toast, format!("post #{id} excluído"));
+                        match crate::db::delete_post(id) {
+                            Ok(()) => {
+                                super::toast_set(&mut self.toast, format!("post #{id} excluído"))
+                            }
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                        }
                         self.reload();
                     }
                 }
@@ -197,6 +221,18 @@ impl PostApp {
                             self.detail = None;
                         } else {
                             super::toast_set(&mut self.toast, "post publicado não pode ser editado");
+                        }
+                    }
+                }
+                KeyCode::Char('u') => {
+                    if let Some(d) = self.detail.clone() {
+                        if d.status == PostStatus::Publishing {
+                            self.confirming_action = Some((d.id, "release"));
+                        } else {
+                            super::toast_set(
+                                &mut self.toast,
+                                "só posts com publicação incerta podem ser liberados",
+                            );
                         }
                     }
                 }
@@ -285,7 +321,9 @@ impl PostApp {
             }
             KeyCode::Char('u') => {
                 if let Some(p) = self.selected_post() {
-                    if p.status.can_revert() {
+                    if p.status == PostStatus::Publishing {
+                        self.confirming_action = Some((p.id, "release"));
+                    } else if p.status.can_revert() {
                         match crate::db::revert_to_draft(p.id) {
                             Ok(()) => {
                                 super::toast_set(
@@ -347,21 +385,8 @@ impl PostApp {
     where
         F: FnOnce(&str) -> std::result::Result<String, crate::linkedin::PublishError>,
     {
-        let Some(post) = crate::db::get_post(id)? else {
-            return Ok(());
-        };
-        if post.content.is_empty() {
-            return Ok(());
-        }
-        let previous = post.status;
-        if !previous.is_open() {
-            super::toast_set(
-                &mut self.toast,
-                "post não está em estado publicável (já publicado ou publicando)",
-            );
-            self.reload();
-            return Ok(());
-        }
+        // Reserva atômica primeiro: nenhuma transação fica aberta durante o
+        // HTTP e o conteúdo lido abaixo é o estado autoritativo da reserva.
         let previous = match crate::db::reserve_for_publish(id) {
             Ok(Some(previous)) => previous,
             Ok(None) => {
@@ -378,6 +403,24 @@ impl PostApp {
                 return Ok(());
             }
         };
+        let Some(post) = crate::db::get_post(id)? else {
+            super::toast_set(
+                &mut self.toast,
+                format!("post #{id} desapareceu após a reserva"),
+            );
+            self.reload();
+            return Ok(());
+        };
+        if post.content.is_empty() {
+            if let Err(e) = crate::db::release_publish(id, previous) {
+                crate::log::error(&format!(
+                    "falha ao liberar reserva do post vazio #{id}: {e:#}"
+                ));
+            }
+            super::toast_set(&mut self.toast, "post vazio — nada a publicar");
+            self.reload();
+            return Ok(());
+        }
 
         super::toast_set(&mut self.toast, "postando...");
         match publish(&post.content) {
@@ -523,10 +566,14 @@ impl PostApp {
             cursor = Some((inner.x + input.chars().count() as u16, inner.y));
         }
         if let Some((id, action)) = &self.confirming_action {
-            let msg = if *action == "post" {
-                format!("# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)")
-            } else {
-                format!("# apagar o post #{id}? (Enter: sim · qualquer: não)")
+            let msg = match *action {
+                "post" => format!(
+                    "# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)"
+                ),
+                "release" => format!(
+                    "# liberar a reserva do post #{id}? Só faça isto após conferir o LinkedIn. (Enter: sim · qualquer: não)"
+                ),
+                _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
             let rect = super::centered(area, msg.chars().count() as u16 + 4, 3);
             let block = Block::default().borders(Borders::ALL).style(Style::default().fg(FOCUS));
@@ -607,7 +654,11 @@ fn post_meta(post: &Post) -> Option<(String, Style)> {
             .scheduled_at
             .as_ref()
             .map(|d| (format!(" → {}", fmt(d)), Style::default().fg(super::POSITIVE))),
-        _ => None,
+        PostStatus::Publishing => post
+            .publish_attempt_at
+            .as_ref()
+            .map(|d| (format!(" ⟳ {}", fmt(d)), Style::default().fg(FOCUS))),
+        PostStatus::Draft => None,
     }
 }
 
@@ -643,9 +694,12 @@ fn list_help(filter: Filter) -> String {
 
 fn detail_help(status: PostStatus) -> String {
     match status {
-        PostStatus::Posted | PostStatus::Publishing => {
-            super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")])
-        }
+        PostStatus::Posted => super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")]),
+        PostStatus::Publishing => super::help_line(&[
+            ("C", "copiar"),
+            ("U", "liberar reserva"),
+            ("Esc", "fechar detalhe"),
+        ]),
         _ => super::help_line(&[
             ("C", "copiar"),
             ("P", "postar"),
@@ -679,6 +733,8 @@ mod tests {
             scheduled_at: Some(Utc::now() - chrono::Duration::hours(1)),
             posted_at: Some(Utc::now()),
             linkedin_post_id: Some("urn:li:share:1".into()),
+            publish_previous_status: None,
+            publish_attempt_at: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -830,6 +886,33 @@ mod tests {
     }
 
     #[test]
+    fn publishing_post_can_be_reconciled_back_to_previous_status() {
+        let _db = TestDb::new("post_reconcile");
+
+        let id = db::insert_post("em voo").unwrap();
+        db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        // tentativa de resultado incerto: post fica reservado em `publishing`
+        assert_eq!(
+            db::reserve_for_publish(id).unwrap(),
+            Some(PostStatus::Scheduled)
+        );
+
+        let mut app = PostApp::new();
+        app.filter = Filter::Ready;
+        app.reload();
+        app.list.select(Some(0));
+
+        app.handle_event(key(KeyCode::Char('u'))).unwrap();
+        assert_eq!(app.confirming_action, Some((id, "release")));
+
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Scheduled);
+        assert_eq!(post.publish_previous_status, None);
+    }
+
+    #[test]
     fn definitive_api_failure_restores_previous_status() {
         let _db = TestDb::new("post_definitive");
 
@@ -855,8 +938,9 @@ mod tests {
         let mut app = PostApp::new();
 
         app.publish(id, |_| {
-            // simula o registro sumindo antes da confirmação local
-            db::delete_post(id).unwrap();
+            // simula o banco local sumindo antes da confirmação (não é possível
+            // excluir um post em `publishing`, então removemos o arquivo)
+            std::fs::remove_file(db::db_path()).unwrap();
             Ok("urn:li:share:1".into())
         })
         .unwrap();

@@ -167,6 +167,11 @@ pub struct Post {
     /// ID do post no LinkedIn (preenchido quando publicado).
     #[allow(dead_code)]
     pub linkedin_post_id: Option<String>,
+    /// Status anterior à reserva `publishing`, usado para reconciliar uma
+    /// tentativa de publicação de resultado incerto.
+    pub publish_previous_status: Option<PostStatus>,
+    /// Instante em que a reserva de publicação foi feita.
+    pub publish_attempt_at: Option<DateTime<Utc>>,
     #[allow(dead_code)]
     pub created_at: DateTime<Utc>,
     #[allow(dead_code)]

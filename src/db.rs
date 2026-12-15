@@ -81,10 +81,33 @@ fn migrate(conn: &Connection) -> Result<()> {
             scheduled_at TEXT,
             posted_at TEXT,
             linkedin_post_id TEXT,
+            publish_previous_status TEXT,
+            publish_attempt_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );",
     )?;
+
+    // Campos de recuperação de publicação (compatível com DBs existentes).
+    let post_cols: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(posts)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (col, ddl) in [
+        (
+            "publish_previous_status",
+            "ALTER TABLE posts ADD COLUMN publish_previous_status TEXT",
+        ),
+        (
+            "publish_attempt_at",
+            "ALTER TABLE posts ADD COLUMN publish_attempt_at TEXT",
+        ),
+    ] {
+        if !post_cols.iter().any(|c| c == col) {
+            conn.execute_batch(&format!("{ddl};"))?;
+        }
+    }
 
     // Migração da v1 (schema antigo com headline/about/style_rules/cta_preference).
     let cols: Vec<String> = {
@@ -200,7 +223,7 @@ pub fn save_profile(p: &Profile) -> Result<()> {
 }
 
 const POST_COLS: &str =
-    "id, content, status, scheduled_at, posted_at, linkedin_post_id, created_at, updated_at";
+    "id, content, status, scheduled_at, posted_at, linkedin_post_id, publish_previous_status, publish_attempt_at, created_at, updated_at";
 
 fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     let dt = |i: usize| -> DateTime<Utc> {
@@ -224,8 +247,12 @@ fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
         scheduled_at: r.get::<_, Option<String>>(3)?.and_then(|s| parse_ts(s).ok()),
         posted_at: r.get::<_, Option<String>>(4)?.and_then(|s| parse_ts(s).ok()),
         linkedin_post_id: r.get(5)?,
-        created_at: dt(6),
-        updated_at: dt(7),
+        publish_previous_status: r
+            .get::<_, Option<String>>(6)?
+            .and_then(|s| PostStatus::parse(&s)),
+        publish_attempt_at: r.get::<_, Option<String>>(7)?.and_then(|s| parse_ts(s).ok()),
+        created_at: dt(8),
+        updated_at: dt(9),
     })
 }
 
@@ -319,10 +346,13 @@ pub fn reserve_for_publish(id: i64) -> Result<Option<PostStatus>> {
     let Some(previous) = previous.filter(|s| s.is_open()) else {
         return Ok(None);
     };
+    let now = Utc::now().to_rfc3339();
     let changed = tx.execute(
-        "UPDATE posts SET status = 'publishing', updated_at = ?1
-         WHERE id = ?2 AND status IN ('draft', 'scheduled')",
-        params![Utc::now().to_rfc3339(), id],
+        "UPDATE posts
+            SET status = 'publishing', publish_previous_status = ?1,
+                publish_attempt_at = ?2, updated_at = ?2
+          WHERE id = ?3 AND status IN ('draft', 'scheduled')",
+        params![previous.as_str(), now, id],
     )?;
     if changed == 0 {
         return Ok(None);
@@ -338,7 +368,8 @@ pub fn confirm_published(id: i64, linkedin_id: &str) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE posts SET status = 'posted', posted_at = ?1, scheduled_at = NULL,
-                          linkedin_post_id = ?2, updated_at = ?1
+                          linkedin_post_id = ?2, publish_previous_status = NULL,
+                          publish_attempt_at = NULL, updated_at = ?1
          WHERE id = ?3 AND status = 'publishing'",
         params![now, linkedin_id, id],
     )?;
@@ -355,7 +386,8 @@ pub fn release_publish(id: i64, previous: PostStatus) -> Result<()> {
     );
     let conn = connect()?;
     let changed = conn.execute(
-        "UPDATE posts SET status = ?1, updated_at = ?2
+        "UPDATE posts SET status = ?1, publish_previous_status = NULL,
+                          publish_attempt_at = NULL, updated_at = ?2
          WHERE id = ?3 AND status = 'publishing'",
         params![previous.as_str(), Utc::now().to_rfc3339(), id],
     )?;
@@ -363,9 +395,29 @@ pub fn release_publish(id: i64, previous: PostStatus) -> Result<()> {
     Ok(())
 }
 
+/// Remove um post localmente. Posts em `publishing` não podem ser excluídos:
+/// o LinkedIn pode já tê-los publicado e o registro local é a única forma de
+/// reconciliar a tentativa.
 pub fn delete_post(id: i64) -> Result<()> {
-    let conn = connect()?;
-    conn.execute("DELETE FROM posts WHERE id = ?1", [id])?;
+    let mut conn = connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let status = match tx.query_row("SELECT status FROM posts WHERE id = ?1", [id], |r| {
+        r.get::<_, String>(0)
+    }) {
+        Ok(raw) => Some(raw),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(status) = status else {
+        anyhow::bail!("post #{id} não encontrado");
+    };
+    ensure!(
+        PostStatus::parse(&status) != Some(PostStatus::Publishing),
+        "post #{id} está sendo publicado e não pode ser excluído"
+    );
+    let changed = tx.execute("DELETE FROM posts WHERE id = ?1", [id])?;
+    ensure!(changed > 0, "post #{id} não encontrado");
+    tx.commit()?;
     Ok(())
 }
 
@@ -535,6 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn reserve_records_previous_status_and_attempt() {
+        let _db = TestDb::new("db_reserve_meta");
+
+        let id = insert_post("reservar").unwrap();
+        schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        assert_eq!(reserve_for_publish(id).unwrap(), Some(PostStatus::Scheduled));
+
+        let reserved = get_post(id).unwrap().unwrap();
+        assert_eq!(reserved.publish_previous_status, Some(PostStatus::Scheduled));
+        assert!(reserved.publish_attempt_at.is_some());
+
+        confirm_published(id, "urn:li:share:77").unwrap();
+        let posted = get_post(id).unwrap().unwrap();
+        assert_eq!(posted.publish_previous_status, None);
+        assert_eq!(posted.publish_attempt_at, None);
+    }
+
+    #[test]
     fn release_publish_restores_previous_status() {
         let _db = TestDb::new("db_release");
 
@@ -546,6 +616,27 @@ mod tests {
         let post = get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);
         assert!(post.scheduled_at.is_some());
+        assert_eq!(post.publish_previous_status, None);
+        assert_eq!(post.publish_attempt_at, None);
+    }
+
+    #[test]
+    fn delete_refuses_publishing_but_removes_open_posts() {
+        let _db = TestDb::new("db_delete");
+
+        let open = insert_post("rascunho").unwrap();
+        delete_post(open).unwrap();
+        assert!(get_post(open).unwrap().is_none());
+
+        let publishing = insert_post("em voo").unwrap();
+        assert!(reserve_for_publish(publishing).unwrap().is_some());
+        assert!(delete_post(publishing).is_err());
+        assert_eq!(
+            get_post(publishing).unwrap().unwrap().status,
+            PostStatus::Publishing
+        );
+
+        assert!(delete_post(999_999).is_err(), "id inexistente deve falhar");
     }
 
     #[test]

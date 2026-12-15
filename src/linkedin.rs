@@ -103,6 +103,17 @@ fn escape_little_text(s: &str) -> String {
     out
 }
 
+/// Classifica a resposta de erro do LinkedIn. Só tratamos como definitivas as
+/// respostas 4xx que garantem nada ter sido criado; `408` (timeout do servidor)
+/// e `429` (limite de requisições) permanecem incertos para nunca duplicar.
+fn classify_error(status: reqwest::StatusCode, message: String) -> PublishError {
+    match status.as_u16() {
+        408 | 429 => PublishError::uncertain(message),
+        400..=499 => PublishError::definitive(message),
+        _ => PublishError::uncertain(message),
+    }
+}
+
 pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, PublishError> {
     // normaliza artefatos de Markdown e valida limites antes de ir pra API
     let content = normalize_commentary(content);
@@ -150,12 +161,7 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
 
     if !status.is_success() {
         crate::log::error(&format!("linkedin: {status}: {text}"));
-        let message = format!("LinkedIn API error ({status}): {text}");
-        return Err(if status.is_client_error() {
-            PublishError::definitive(message)
-        } else {
-            PublishError::uncertain(message)
-        });
+        return Err(classify_error(status, format!("LinkedIn API error ({status}): {text}")));
     }
     let post_id = resp_h
         .get("x-restli-id")
@@ -238,5 +244,18 @@ mod tests {
     #[test]
     fn limite_da_api_maior_que_o_editorial() {
         assert!(MAX_COMMENTARY_CHARS > 1800); // geração fica sob o teto de 1800
+    }
+
+    #[test]
+    fn classifica_4xx_definitivo_mas_408_429_incerto() {
+        use reqwest::StatusCode;
+        for code in [400, 401, 403, 404, 422] {
+            let err = classify_error(StatusCode::from_u16(code).unwrap(), format!("erro {code}"));
+            assert!(err.is_definitive(), "{code} deveria ser definitivo");
+        }
+        for code in [408, 429, 500, 502, 503] {
+            let err = classify_error(StatusCode::from_u16(code).unwrap(), format!("erro {code}"));
+            assert!(!err.is_definitive(), "{code} deveria ser incerto");
+        }
     }
 }
