@@ -29,10 +29,10 @@ pub struct GenerateApp {
 }
 
 impl GenerateApp {
-    pub fn new() -> Self {
-        Self {
-            cfg: db::load_config().resolved(),
-            profile: db::load_profile(),
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            cfg: db::load_config()?.resolved(),
+            profile: db::load_profile()?,
             history: vec![(
                 "assistant".into(),
                 "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema? Sobre o que você quer\
@@ -50,7 +50,7 @@ impl GenerateApp {
             pending_rx: None,
             spinner_tick: 0,
             blink: true,
-        }
+        })
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -188,7 +188,7 @@ impl GenerateApp {
         if !self.cfg.ai_ready() {
             super::toast_set(
                 &mut self.toast,
-                "configure a IA em Configure (tab IA) antes de gerar",
+                "defina AI_API_KEY ou OPENAI_API_KEY antes de gerar",
             );
             return Ok(());
         }

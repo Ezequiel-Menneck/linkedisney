@@ -1,22 +1,22 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
+    #[serde(skip)]
     pub ai_api_key: String,
     pub ai_base_url: String,
     pub ai_model: String,
+    #[serde(skip)]
     pub li_client_id: String,
+    #[serde(skip)]
     pub li_client_secret: String,
+    #[serde(skip)]
     pub linkedin_access_token: String,
     pub linkedin_author_urn: String,
     /// Versão mensal da API REST do LinkedIn (ex: "202608"); window devida.
-    #[serde(default = "li_api_version_default")]
     pub li_api_version: String,
-}
-
-fn li_api_version_default() -> String {
-    LINKEDIN_API_VERSION_DEFAULT.to_string()
 }
 
 pub const OAUTH_REDIRECT_PORT: u16 = 6555;
@@ -27,36 +27,29 @@ pub const OAUTH_REDIRECT_URI: &str = "http://localhost:6555/callback";
 pub const LINKEDIN_API_VERSION_DEFAULT: &str = "202608";
 
 impl Config {
-    /// Resolve a conexão com a IA na ordem: config.json -> env vars -> defaults.
-    pub fn resolved(&self) -> Config {
-        let mut c = self.clone();
-        if c.ai_api_key.is_empty() {
-            if let Ok(k) = std::env::var("AI_API_KEY").or_else(|_| std::env::var("OPENAI_API_KEY")) {
-                c.ai_api_key = k;
-            }
-        }
-        if c.ai_base_url.is_empty() {
-            c.ai_base_url =
+    /// Combina preferências locais com credenciais do ambiente.
+    pub fn resolved(mut self) -> Self {
+        self.ai_api_key = std::env::var("AI_API_KEY")
+            .or_else(|_| std::env::var("OPENAI_API_KEY"))
+            .unwrap_or_default();
+        self.li_client_id = std::env::var("LINKEDIN_CLIENT_ID").unwrap_or_default();
+        self.li_client_secret = std::env::var("LINKEDIN_CLIENT_SECRET").unwrap_or_default();
+        self.linkedin_access_token = std::env::var("LINKEDIN_ACCESS_TOKEN").unwrap_or_default();
+        if self.ai_base_url.is_empty() {
+            self.ai_base_url =
                 std::env::var("AI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         }
-        if c.ai_model.is_empty() {
-            c.ai_model = std::env::var("AI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+        if self.ai_model.is_empty() {
+            self.ai_model = std::env::var("AI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
         }
-        if c.li_client_id.is_empty() {
-            if let Ok(v) = std::env::var("LINKEDIN_CLIENT_ID") {
-                c.li_client_id = v;
-            }
+        if self.linkedin_author_urn.is_empty() {
+            self.linkedin_author_urn = std::env::var("LINKEDIN_AUTHOR_URN").unwrap_or_default();
         }
-        if c.li_client_secret.is_empty() {
-            if let Ok(v) = std::env::var("LINKEDIN_CLIENT_SECRET") {
-                c.li_client_secret = v;
-            }
-        }
-        if c.li_api_version.trim().is_empty() {
-            c.li_api_version = std::env::var("LINKEDIN_API_VERSION")
+        if self.li_api_version.trim().is_empty() {
+            self.li_api_version = std::env::var("LINKEDIN_API_VERSION")
                 .unwrap_or_else(|_| LINKEDIN_API_VERSION_DEFAULT.to_string());
         }
-        c
+        self
     }
 
     pub fn ai_ready(&self) -> bool {

@@ -37,9 +37,9 @@ pub struct PostApp {
 }
 
 impl PostApp {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self> {
         let mut app = Self {
-            cfg: crate::db::load_config().resolved(),
+            cfg: crate::db::load_config()?.resolved(),
             filter: Filter::Ready,
             posts: vec![],
             list: ListState::default(),
@@ -52,11 +52,8 @@ impl PostApp {
             toast: None,
             blink: true,
         };
-        app.reload();
-        if !app.posts.is_empty() {
-            app.list.select(Some(0));
-        }
-        app
+        app.reload()?;
+        Ok(app)
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -100,7 +97,7 @@ impl PostApp {
                     if let Some((id, text)) = self.editor.clone() {
                         crate::db::update_post_content(id, &text)?;
                         super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
-                        self.reload();
+                        self.reload()?;
                     }
                     self.editor = None;
                     self.editor_confirm = false;
@@ -164,7 +161,7 @@ impl PostApp {
                     } else {
                         crate::db::delete_post(id)?;
                         super::toast_set(&mut self.toast, format!("post #{id} excluído"));
-                        self.reload();
+                        self.reload()?;
                     }
                 }
                 _ => self.confirming_action = None,
@@ -206,7 +203,7 @@ impl PostApp {
                     Filter::Scheduled => Filter::Posted,
                     Filter::Posted => Filter::Ready,
                 };
-                self.reload();
+                self.reload()?;
             }
             KeyCode::Left => {
                 self.filter = match self.filter {
@@ -214,7 +211,7 @@ impl PostApp {
                     Filter::Scheduled => Filter::Ready,
                     Filter::Posted => Filter::Scheduled,
                 };
-                self.reload();
+                self.reload()?;
             }
             KeyCode::Down => {
                 let n = self.posts.len();
@@ -254,7 +251,7 @@ impl PostApp {
                 if let Some(id) = self.selected_id() {
                     crate::db::update_post_status_raw(id, "draft")?;
                     super::toast_set(&mut self.toast, format!("#{id} voltou para rascunho"));
-                    self.reload();
+                    self.reload()?;
                 }
             }
             _ => {}
@@ -270,19 +267,20 @@ impl PostApp {
         self.list.selected().and_then(|i| self.posts.get(i)).cloned()
     }
 
-    fn reload(&mut self) {
+    fn reload(&mut self) -> Result<()> {
         let statuses: &[&str] = match self.filter {
             Filter::Ready => &["draft"],
             Filter::Scheduled => &["scheduled"],
             Filter::Posted => &["posted"],
         };
-        self.posts = crate::db::list_posts(statuses).unwrap_or_default();
+        self.posts = crate::db::list_posts(statuses)?;
         if self.posts.is_empty() {
             self.list.select(None);
         } else {
             let i = self.list.selected().unwrap_or(0).min(self.posts.len() - 1);
             self.list.select(Some(i));
         }
+        Ok(())
     }
 
     fn post_now(&mut self, id: i64) -> Result<()> {
@@ -299,7 +297,7 @@ impl PostApp {
             }
             Err(e) => self.status = format!("erro: {e}"),
         }
-        self.reload();
+        self.reload()?;
         Ok(())
     }
 
@@ -318,7 +316,7 @@ impl PostApp {
             "post #{id} agendado para {}",
             dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
         ));
-        self.reload();
+        self.reload()?;
         Ok(())
     }
 
