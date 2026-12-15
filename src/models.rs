@@ -112,13 +112,65 @@ impl Fact {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostStatus {
+    Draft,
+    Scheduled,
+    Publishing,
+    Posted,
+}
+
+impl PostStatus {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "draft" => Some(Self::Draft),
+            "scheduled" => Some(Self::Scheduled),
+            "publishing" => Some(Self::Publishing),
+            "posted" => Some(Self::Posted),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Scheduled => "scheduled",
+            Self::Publishing => "publishing",
+            Self::Posted => "posted",
+        }
+    }
+
+    /// Rascunho ou agendado: ainda pode ser editado, agendado ou publicado.
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Draft | Self::Scheduled)
+    }
+
+    /// Apenas agendados podem voltar para rascunho.
+    pub fn can_revert(self) -> bool {
+        self == Self::Scheduled
+    }
+}
+
+impl std::fmt::Display for PostStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Post {
     pub id: i64,
     pub content: String,
-    pub status: String,
+    pub status: PostStatus,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub posted_at: Option<DateTime<Utc>>,
+    /// ID do post no LinkedIn (preenchido quando publicado).
+    #[allow(dead_code)]
+    pub linkedin_post_id: Option<String>,
+    /// Instante em que a reserva de publicação foi feita.
+    pub publish_attempt_at: Option<DateTime<Utc>>,
+    #[allow(dead_code)]
     pub created_at: DateTime<Utc>,
+    #[allow(dead_code)]
     pub updated_at: DateTime<Utc>,
 }
