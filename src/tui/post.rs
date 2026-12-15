@@ -8,7 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
 
-use crate::models::Post;
+use crate::models::{Post, PostStatus};
 
 use super::{Flow, FOCUS, THEME};
 
@@ -100,13 +100,13 @@ impl PostApp {
                     if let Some((id, text)) = self.editor.clone() {
                         match crate::db::update_post_content(id, &text) {
                             Ok(()) => {
-                                super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
+                                self.editor = None;
                                 self.reload();
+                                super::toast_set(&mut self.toast, format!("post #{id} atualizado"));
                             }
-                            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
                         }
                     }
-                    self.editor = None;
                     self.editor_confirm = false;
                 }
                 KeyCode::Char('n') | KeyCode::Char('d') => {
@@ -180,7 +180,7 @@ impl PostApp {
                 KeyCode::Esc | KeyCode::Char('q') => self.detail = None,
                 KeyCode::Char('p') => {
                     if let Some(d) = self.detail.clone() {
-                        if d.can_publish() {
+                        if d.status.is_open() {
                             self.confirming_action = Some((d.id, "post"));
                         } else {
                             super::toast_set(
@@ -192,7 +192,7 @@ impl PostApp {
                 }
                 KeyCode::Char('e') => {
                     if let Some(d) = self.detail.clone() {
-                        if d.can_edit() {
+                        if d.status.is_open() {
                             self.editor = Some((d.id, d.content.clone()));
                             self.detail = None;
                         } else {
@@ -247,7 +247,7 @@ impl PostApp {
             }
             KeyCode::Char('p') => {
                 if let Some(p) = self.selected_post() {
-                    if p.can_publish() {
+                    if p.status.is_open() {
                         self.confirming_action = Some((p.id, "post"));
                     } else {
                         super::toast_set(
@@ -259,7 +259,7 @@ impl PostApp {
             }
             KeyCode::Char('s') => {
                 if let Some(p) = self.selected_post() {
-                    if p.can_schedule() {
+                    if p.status.is_open() {
                         self.scheduling = Some(String::new());
                     } else {
                         super::toast_set(
@@ -271,7 +271,7 @@ impl PostApp {
             }
             KeyCode::Char('e') => {
                 if let Some(p) = self.selected_post() {
-                    if p.can_edit() {
+                    if p.status.is_open() {
                         self.editor = Some((p.id, p.content.clone()));
                     } else {
                         super::toast_set(&mut self.toast, "post publicado não pode ser editado");
@@ -285,8 +285,8 @@ impl PostApp {
             }
             KeyCode::Char('u') => {
                 if let Some(p) = self.selected_post() {
-                    if p.can_revert() {
-                        match crate::db::update_post_status_raw(p.id, "draft") {
+                    if p.status.can_revert() {
+                        match crate::db::revert_to_draft(p.id) {
                             Ok(()) => {
                                 super::toast_set(
                                     &mut self.toast,
@@ -294,7 +294,7 @@ impl PostApp {
                                 );
                                 self.reload();
                             }
-                            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
                         }
                     } else {
                         super::toast_set(
@@ -318,10 +318,12 @@ impl PostApp {
     }
 
     fn reload(&mut self) {
-        let statuses: &[&str] = match self.filter {
-            Filter::Ready => &["draft"],
-            Filter::Scheduled => &["scheduled"],
-            Filter::Posted => &["posted"],
+        let statuses: &[PostStatus] = match self.filter {
+            // Publicações com resultado incerto ficam visíveis aqui para o
+            // usuário perceber que o post está reservado (não some da TUI).
+            Filter::Ready => &[PostStatus::Draft, PostStatus::Publishing],
+            Filter::Scheduled => &[PostStatus::Scheduled],
+            Filter::Posted => &[PostStatus::Posted],
         };
         self.posts = crate::db::list_posts(statuses).unwrap_or_default();
         if self.posts.is_empty() {
@@ -333,18 +335,85 @@ impl PostApp {
     }
 
     fn post_now(&mut self, id: i64) -> Result<()> {
-        let content = crate::db::get_post(id)?.map(|p| p.content).unwrap_or_default();
-        if content.is_empty() {
+        let cfg = self.cfg.clone();
+        self.publish(id, move |content| {
+            super::block_on(crate::linkedin::create_text_post(&cfg, content))
+        })
+    }
+
+    /// Fluxo de publicação com reserva atômica. O callback `publish` só é
+    /// chamado depois de ganharmos a corrida `draft/scheduled -> publishing`.
+    fn publish<F>(&mut self, id: i64, publish: F) -> Result<()>
+    where
+        F: FnOnce(&str) -> std::result::Result<String, crate::linkedin::PublishError>,
+    {
+        let Some(post) = crate::db::get_post(id)? else {
+            return Ok(());
+        };
+        if post.content.is_empty() {
             return Ok(());
         }
+        let previous = post.status;
+        if !previous.is_open() {
+            super::toast_set(
+                &mut self.toast,
+                "post não está em estado publicável (já publicado ou publicando)",
+            );
+            self.reload();
+            return Ok(());
+        }
+        let previous = match crate::db::reserve_for_publish(id) {
+            Ok(Some(previous)) => previous,
+            Ok(None) => {
+                super::toast_set(
+                    &mut self.toast,
+                    "post já está sendo publicado ou já foi publicado",
+                );
+                self.reload();
+                return Ok(());
+            }
+            Err(e) => {
+                super::toast_set(&mut self.toast, format!("falha ao reservar publicação: {e}"));
+                self.reload();
+                return Ok(());
+            }
+        };
+
         super::toast_set(&mut self.toast, "postando...");
-        let cfg = self.cfg.clone();
-        match super::block_on(crate::linkedin::create_text_post(&cfg, &content)) {
-            Ok(ext) => match crate::db::mark_posted(id, &ext) {
+        match publish(&post.content) {
+            Ok(ext) => match crate::db::confirm_published(id, &ext) {
                 Ok(()) => super::toast_set(&mut self.toast, format!("post #{id} publicado!")),
-                Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
+                Err(e) => {
+                    // LinkedIn confirmou, mas o banco falhou. Mantemos a reserva
+                    // para impedir republicação; não fazemos retry automático.
+                    crate::log::error(&format!(
+                        "post #{id} publicado no LinkedIn, mas falhou ao salvar localmente: {e:#}"
+                    ));
+                    super::toast_set(
+                        &mut self.toast,
+                        format!(
+                            "publicado no LinkedIn, mas falhou ao salvar local: {e}. NÃO republique."
+                        ),
+                    );
+                }
             },
-            Err(e) => self.status = format!("erro: {e}"),
+            Err(e) if e.is_definitive() => {
+                if let Err(release_err) = crate::db::release_publish(id, previous) {
+                    crate::log::error(&format!(
+                        "falha ao desfazer reserva do post #{id}: {release_err:#}"
+                    ));
+                }
+                self.status = format!("erro: {e}");
+            }
+            Err(e) => {
+                // Resultado incerto (timeout/5xx): não libera a reserva para
+                // evitar publicação duplicada. O usuário deve conferir o LinkedIn.
+                crate::log::error(&format!(
+                    "resultado incerto ao publicar post #{id}: {e:#} — reserva mantida"
+                ));
+                self.status =
+                    format!("erro incerto: {e} — confira o LinkedIn antes de tentar de novo");
+            }
         }
         self.reload();
         Ok(())
@@ -398,10 +467,11 @@ impl PostApp {
             .map(|p| {
                 use ratatui::text::Span;
                 let first = p.content.lines().next().unwrap_or("").chars().take(56).collect::<String>();
-                let status_tag = match p.status.as_str() {
-                    "scheduled" => Span::styled(format!("{:<9}", "[agendada]"), Style::default().fg(super::POSITIVE)),
-                    "posted" => Span::styled(format!("{:<9}", "[postado]"), Style::default().fg(super::ACCENT)),
-                    _ => Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS)),
+                let status_tag = match p.status {
+                    PostStatus::Scheduled => Span::styled(format!("{:<9}", "[agendada]"), Style::default().fg(super::POSITIVE)),
+                    PostStatus::Posted => Span::styled(format!("{:<9}", "[postado]"), Style::default().fg(super::ACCENT)),
+                    PostStatus::Publishing => Span::styled(format!("{:<9}", "[publicando]"), Style::default().fg(FOCUS)),
+                    PostStatus::Draft => Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS)),
                 };
                 let (meta, meta_style) = post_meta(p).unwrap_or_else(|| {
                     (String::new(), Style::default().fg(Color::Reset))
@@ -427,7 +497,7 @@ impl PostApp {
             format!("{}  |  Tab: filtro · Esc: sair", self.status)
         };
         if let Some(post) = &self.detail {
-            f.render_widget(Paragraph::new(detail_help(&post.status)), chunks[2]);
+            f.render_widget(Paragraph::new(detail_help(post.status)), chunks[2]);
         } else {
             f.render_widget(Paragraph::new(status), chunks[2]);
         }
@@ -528,12 +598,12 @@ impl PostApp {
 /// agendados mostram a data agendada. A data agendada nunca se sobrepõe à real.
 fn post_meta(post: &Post) -> Option<(String, Style)> {
     let fmt = |d: &DateTime<Utc>| d.with_timezone(&Local).format("%d/%m %H:%M").to_string();
-    match post.status.as_str() {
-        "posted" => post
+    match post.status {
+        PostStatus::Posted => post
             .posted_at
             .as_ref()
             .map(|d| (format!(" ✓ {}", fmt(d)), Style::default().fg(super::ACCENT))),
-        "scheduled" => post
+        PostStatus::Scheduled => post
             .scheduled_at
             .as_ref()
             .map(|d| (format!(" → {}", fmt(d)), Style::default().fg(super::POSITIVE))),
@@ -571,9 +641,11 @@ fn list_help(filter: Filter) -> String {
     }
 }
 
-fn detail_help(status: &str) -> String {
+fn detail_help(status: PostStatus) -> String {
     match status {
-        "posted" => super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")]),
+        PostStatus::Posted | PostStatus::Publishing => {
+            super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")])
+        }
         _ => super::help_line(&[
             ("C", "copiar"),
             ("P", "postar"),
@@ -594,11 +666,16 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn publish(id: i64, external_id: &str) {
+        assert!(db::reserve_for_publish(id).unwrap().is_some());
+        db::confirm_published(id, external_id).unwrap();
+    }
+
     fn posted_post(id: i64) -> Post {
         Post {
             id,
             content: "publicado".into(),
-            status: "posted".into(),
+            status: PostStatus::Posted,
             scheduled_at: Some(Utc::now() - chrono::Duration::hours(1)),
             posted_at: Some(Utc::now()),
             linkedin_post_id: Some("urn:li:share:1".into()),
@@ -621,7 +698,7 @@ mod tests {
 
         let id = db::insert_post("publicado").unwrap();
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        db::mark_posted(id, "urn:li:share:9").unwrap();
+        publish(id, "urn:li:share:9");
 
         let mut app = PostApp::new();
         app.filter = Filter::Posted;
@@ -636,7 +713,7 @@ mod tests {
         }
 
         let post = db::get_post(id).unwrap().unwrap();
-        assert_eq!(post.status, "posted");
+        assert_eq!(post.status, PostStatus::Posted);
         assert!(post.scheduled_at.is_none());
     }
 
@@ -645,7 +722,7 @@ mod tests {
         let _db = TestDb::new("post_posted_detail");
 
         let id = db::insert_post("publicado").unwrap();
-        db::mark_posted(id, "urn:li:share:3").unwrap();
+        publish(id, "urn:li:share:3");
 
         let mut app = PostApp::new();
         app.filter = Filter::Posted;
@@ -678,7 +755,7 @@ mod tests {
         app.handle_event(key(KeyCode::Char('u'))).unwrap();
 
         let post = db::get_post(id).unwrap().unwrap();
-        assert_eq!(post.status, "draft");
+        assert_eq!(post.status, PostStatus::Draft);
         assert!(post.scheduled_at.is_none());
     }
 
@@ -703,5 +780,93 @@ mod tests {
 
         app.handle_event(key(KeyCode::Char('e'))).unwrap();
         assert!(app.editor.as_ref().is_some_and(|(eid, _)| *eid == id));
+    }
+
+    #[test]
+    fn editor_is_preserved_when_save_fails() {
+        let _db = TestDb::new("post_editor_failure");
+
+        let id = db::insert_post("rascunho").unwrap();
+        // reserva torna o post não editável, forçando falha no UPDATE
+        assert!(db::reserve_for_publish(id).unwrap().is_some());
+
+        let mut app = PostApp::new();
+        app.editor = Some((id, "texto que não pode ser perdido".into()));
+        app.editor_confirm = true;
+
+        app.handle_event(key(KeyCode::Char('s'))).unwrap();
+
+        let (eid, text) = app.editor.clone().expect("editor deve continuar aberto");
+        assert_eq!(eid, id);
+        assert_eq!(text, "texto que não pode ser perdido");
+        assert!(!app.editor_confirm);
+    }
+
+    #[test]
+    fn stale_tui_does_not_publish_reserved_post() {
+        let _db = TestDb::new("post_stale");
+
+        let id = db::insert_post("rascunho").unwrap();
+        let mut app = PostApp::new();
+        app.filter = Filter::Ready;
+        app.reload();
+        app.list.select(Some(0));
+
+        // outra instância reserva o post antes desta confirmar
+        assert!(db::reserve_for_publish(id).unwrap().is_some());
+
+        let mut called = false;
+        app.publish(id, |_| {
+            called = true;
+            Ok("urn:li:share:dup".into())
+        })
+        .unwrap();
+
+        assert!(!called, "não deve chamar a API quando a reserva falhou");
+        assert_eq!(
+            db::get_post(id).unwrap().unwrap().status,
+            PostStatus::Publishing
+        );
+    }
+
+    #[test]
+    fn definitive_api_failure_restores_previous_status() {
+        let _db = TestDb::new("post_definitive");
+
+        let id = db::insert_post("conteúdo").unwrap();
+        db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+
+        let mut app = PostApp::new();
+        app.publish(id, |_| {
+            Err(crate::linkedin::PublishError::definitive("rejeitado"))
+        })
+        .unwrap();
+
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Scheduled);
+        assert!(post.scheduled_at.is_some());
+    }
+
+    #[test]
+    fn linkedin_success_with_db_failure_warns_not_to_republish() {
+        let _db = TestDb::new("post_success_db_fail");
+
+        let id = db::insert_post("conteúdo").unwrap();
+        let mut app = PostApp::new();
+
+        app.publish(id, |_| {
+            // simula o registro sumindo antes da confirmação local
+            db::delete_post(id).unwrap();
+            Ok("urn:li:share:1".into())
+        })
+        .unwrap();
+
+        assert!(
+            app.toast
+                .as_ref()
+                .map(|(msg, _)| msg.contains("NÃO republique"))
+                .unwrap_or(false),
+            "deve avisar para não republicar"
+        );
     }
 }

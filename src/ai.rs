@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::models::{Config, Fact, Post, Profile};
+use crate::models::{Config, Fact, Post, PostStatus, Profile};
 
 /// Limite de caracteres do post final (inclui espaços e quebras de linha).
 pub const MAX_POST_CHARS: usize = 1800;
@@ -227,7 +227,7 @@ pub fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String>
     scored.sort_unstable_by(|a, b| b.cmp(&a));
     let picked: Vec<&Post> = if scored.is_empty() {
         // nenhuma sobreposição: 1 post publicado mais recente como âncora
-        posts.iter().filter(|p| p.status == "posted").take(1).collect()
+        posts.iter().filter(|p| p.status == PostStatus::Posted).take(1).collect()
     } else {
         scored
             .iter()
@@ -351,7 +351,7 @@ pub async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{FACT, PREF, Post};
+    use crate::models::{PostStatus, FACT, PREF, Post};
     use chrono::Utc;
 
     fn full_profile() -> Profile {
@@ -373,7 +373,7 @@ mod tests {
         Post {
             id,
             content: content.into(),
-            status: status.into(),
+            status: PostStatus::parse(status).expect("status de teste válido"),
             scheduled_at: None,
             posted_at: None,
             linkedin_post_id: None,

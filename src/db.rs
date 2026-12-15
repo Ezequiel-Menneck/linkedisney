@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 
-use crate::models::{Config, Fact, Post, Profile, FACT, PREF};
+use crate::models::{Config, Fact, Post, PostStatus, Profile, FACT, PREF};
 
 /// Procura a raiz do projeto (pasta com Cargo.toml ou .git) a partir do cwd.
 fn project_root() -> PathBuf {
@@ -20,11 +20,26 @@ fn project_root() -> PathBuf {
     }
 }
 
+// Diretório de dados alternativo, injetado por thread nos testes. Evita
+// mutação global de variáveis de ambiente e permite testes em paralelo.
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_DATA_DIR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next))
+}
+
 pub fn data_dir() -> PathBuf {
-    // Permite isolar os dados em testes (e em execuções paralelas).
-    let dir = std::env::var_os("LINKEDISNEY_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project_root().join(".linkedisney"));
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
+        fs::create_dir_all(&dir).expect("falha ao criar diretório de dados");
+        return dir;
+    }
+    let dir = project_root().join(".linkedisney");
     fs::create_dir_all(&dir).expect("falha ao criar diretório de dados");
     dir
 }
@@ -40,6 +55,8 @@ pub fn config_path() -> PathBuf {
 pub fn connect() -> Result<Connection> {
     let conn = Connection::open(db_path()).context("falha ao abrir sqlite")?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    // Duas instâncias podem disputar escrita; espera em vez de falhar na hora.
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     migrate(&conn)?;
     Ok(conn)
 }
@@ -189,10 +206,21 @@ fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     let dt = |i: usize| -> DateTime<Utc> {
         r.get::<_, String>(i).ok().and_then(|s| parse_ts(s).ok()).unwrap_or_else(Utc::now)
     };
+    let raw_status: String = r.get(2)?;
+    let status = PostStatus::parse(&raw_status).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("status desconhecido: {raw_status}"),
+            )),
+        )
+    })?;
     Ok(Post {
         id: r.get(0)?,
         content: r.get(1)?,
-        status: r.get(2)?,
+        status,
         scheduled_at: r.get::<_, Option<String>>(3)?.and_then(|s| parse_ts(s).ok()),
         posted_at: r.get::<_, Option<String>>(4)?.and_then(|s| parse_ts(s).ok()),
         linkedin_post_id: r.get(5)?,
@@ -215,15 +243,19 @@ pub fn insert_post(content: &str) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
-pub fn list_posts(statuses: &[&str]) -> Result<Vec<Post>> {
+pub fn list_posts(statuses: &[PostStatus]) -> Result<Vec<Post>> {
+    if statuses.is_empty() {
+        return Ok(Vec::new());
+    }
     let conn = connect()?;
-    let placeholders = statuses.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let labels: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+    let placeholders = labels.iter().map(|_| "?").collect::<Vec<_>>().join(",");
     let sql = format!(
         "SELECT {POST_COLS} FROM posts WHERE status IN ({placeholders}) ORDER BY updated_at DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let posts = stmt
-        .query_map(rusqlite::params_from_iter(statuses.iter()), row_to_post)?
+        .query_map(rusqlite::params_from_iter(labels.iter()), row_to_post)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(posts)
 }
@@ -249,28 +281,14 @@ pub fn update_post_content(id: i64, content: &str) -> Result<()> {
 
 /// Transição para rascunho. Só é permitida a partir de um post agendado
 /// (limpando o agendamento); publicados ficam imutáveis.
-pub fn update_post_status_raw(id: i64, status: &str) -> Result<()> {
-    let from: &[&str] = match status {
-        "draft" => &["scheduled"],
-        other => anyhow::bail!("transição inválida para {other}"),
-    };
-    let placeholders = from.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "UPDATE posts SET status = ?1, scheduled_at = NULL, updated_at = ?2
-         WHERE id = ?3 AND status IN ({placeholders})"
-    );
+pub fn revert_to_draft(id: i64) -> Result<()> {
     let conn = connect()?;
-    let now = Utc::now().to_rfc3339();
-    let mut values: Vec<&dyn rusqlite::ToSql> = vec![&status, &now, &id];
-    for s in from {
-        values.push(s);
-    }
-    let changed = conn.execute(&sql, values.as_slice())?;
-    ensure!(
-        changed > 0,
-        "transição inválida: post #{id} não está em {}",
-        from.join("/")
-    );
+    let changed = conn.execute(
+        "UPDATE posts SET status = 'draft', scheduled_at = NULL, updated_at = ?1
+         WHERE id = ?2 AND status = 'scheduled'",
+        params![Utc::now().to_rfc3339(), id],
+    )?;
+    ensure!(changed > 0, "post #{id} não está agendado");
     Ok(())
 }
 
@@ -285,16 +303,63 @@ pub fn schedule_post(id: i64, at: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
-pub fn mark_posted(id: i64, linkedin_id: &str) -> Result<()> {
+/// Reserva atômica para publicação: `draft`/`scheduled` -> `publishing`.
+/// Retorna o status anterior apenas para quem venceu a corrida. Impede que
+/// duas instâncias publiquem o mesmo post no LinkedIn.
+pub fn reserve_for_publish(id: i64) -> Result<Option<PostStatus>> {
+    let mut conn = connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let previous = match tx.query_row("SELECT status FROM posts WHERE id = ?1", [id], |r| {
+        r.get::<_, String>(0)
+    }) {
+        Ok(raw) => PostStatus::parse(&raw),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let Some(previous) = previous.filter(|s| s.is_open()) else {
+        return Ok(None);
+    };
+    let changed = tx.execute(
+        "UPDATE posts SET status = 'publishing', updated_at = ?1
+         WHERE id = ?2 AND status IN ('draft', 'scheduled')",
+        params![Utc::now().to_rfc3339(), id],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    tx.commit()?;
+    Ok(Some(previous))
+}
+
+/// Confirma publicação externa bem-sucedida: `publishing` -> `posted`.
+/// Limpa `scheduled_at` e registra o ID externo.
+pub fn confirm_published(id: i64, linkedin_id: &str) -> Result<()> {
     let conn = connect()?;
     let now = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE posts SET status = 'posted', posted_at = ?1, scheduled_at = NULL,
                           linkedin_post_id = ?2, updated_at = ?1
-         WHERE id = ?3 AND status IN ('draft', 'scheduled')",
+         WHERE id = ?3 AND status = 'publishing'",
         params![now, linkedin_id, id],
     )?;
-    ensure!(changed > 0, "post #{id} já foi publicado");
+    ensure!(changed > 0, "post #{id} não está reservado para publicação");
+    Ok(())
+}
+
+/// Desfaz a reserva após falha definitiva da API (nada foi publicado),
+/// devolvendo o post ao estado anterior.
+pub fn release_publish(id: i64, previous: PostStatus) -> Result<()> {
+    ensure!(
+        previous.is_open(),
+        "status anterior inválido para liberar publicação: {previous}"
+    );
+    let conn = connect()?;
+    let changed = conn.execute(
+        "UPDATE posts SET status = ?1, updated_at = ?2
+         WHERE id = ?3 AND status = 'publishing'",
+        params![previous.as_str(), Utc::now().to_rfc3339(), id],
+    )?;
+    ensure!(changed > 0, "post #{id} não está reservado para publicação");
     Ok(())
 }
 
@@ -356,39 +421,35 @@ pub fn delete_fact(id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Isola o banco de dados em testes, serializando os testes que o acessam.
+/// Isola o banco de dados em testes via injeção por thread (sem mutex global
+/// nem mutação de variáveis de ambiente). Testes podem rodar em paralelo.
 #[cfg(test)]
 pub mod test_support {
+    use super::replace_test_data_dir;
     use std::path::PathBuf;
-    use std::sync::{Mutex, MutexGuard};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     pub struct TestDb {
-        _guard: MutexGuard<'static, ()>,
         dir: PathBuf,
+        previous: Option<PathBuf>,
     }
 
     impl TestDb {
         pub fn new(name: &str) -> Self {
-            let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = std::env::temp_dir().join(format!(
                 "linkedisney-test-{}-{name}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("criar diretório de teste");
-            // SAFETY: os testes que tocam no banco seguram ENV_LOCK, então
-            // ninguém lê/escreve variáveis de ambiente concorrentemente.
-            unsafe { std::env::set_var("LINKEDISNEY_DATA_DIR", &dir) };
-            Self { _guard: guard, dir }
+            let previous = replace_test_data_dir(Some(dir.clone()));
+            Self { dir, previous }
         }
     }
 
     impl Drop for TestDb {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
-            unsafe { std::env::remove_var("LINKEDISNEY_DATA_DIR") };
+            replace_test_data_dir(self.previous.take());
         }
     }
 }
@@ -397,6 +458,11 @@ pub mod test_support {
 mod tests {
     use super::test_support::TestDb;
     use super::*;
+
+    fn publish(id: i64, external_id: &str) {
+        assert!(reserve_for_publish(id).unwrap().is_some());
+        confirm_published(id, external_id).unwrap();
+    }
 
     #[test]
     fn valid_transitions_apply_and_clear_scheduled_at() {
@@ -407,12 +473,12 @@ mod tests {
         schedule_post(id, at).unwrap();
 
         let scheduled = get_post(id).unwrap().unwrap();
-        assert_eq!(scheduled.status, "scheduled");
+        assert_eq!(scheduled.status, PostStatus::Scheduled);
         assert!(scheduled.scheduled_at.is_some());
 
-        mark_posted(id, "urn:li:share:42").unwrap();
+        publish(id, "urn:li:share:42");
         let posted = get_post(id).unwrap().unwrap();
-        assert_eq!(posted.status, "posted");
+        assert_eq!(posted.status, PostStatus::Posted);
         assert!(posted.posted_at.is_some());
         assert!(posted.scheduled_at.is_none(), "scheduled_at deve ser limpo");
         assert_eq!(posted.linkedin_post_id.as_deref(), Some("urn:li:share:42"));
@@ -424,16 +490,17 @@ mod tests {
 
         let id = insert_post("original").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        mark_posted(id, "urn:li:share:1").unwrap();
+        publish(id, "urn:li:share:1");
 
         assert!(update_post_content(id, "alterado").is_err());
         assert!(schedule_post(id, Utc::now()).is_err());
-        assert!(mark_posted(id, "urn:li:share:2").is_err());
-        assert!(update_post_status_raw(id, "draft").is_err());
+        assert!(reserve_for_publish(id).unwrap().is_none());
+        assert!(confirm_published(id, "urn:li:share:2").is_err());
+        assert!(revert_to_draft(id).is_err());
 
         let post = get_post(id).unwrap().unwrap();
         assert_eq!(post.content, "original");
-        assert_eq!(post.status, "posted");
+        assert_eq!(post.status, PostStatus::Posted);
         assert_eq!(post.linkedin_post_id.as_deref(), Some("urn:li:share:1"));
     }
 
@@ -443,10 +510,58 @@ mod tests {
 
         let id = insert_post("agendado").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        update_post_status_raw(id, "draft").unwrap();
+        revert_to_draft(id).unwrap();
 
         let post = get_post(id).unwrap().unwrap();
-        assert_eq!(post.status, "draft");
+        assert_eq!(post.status, PostStatus::Draft);
         assert!(post.scheduled_at.is_none());
+    }
+
+    #[test]
+    fn reserve_for_publish_only_wins_once() {
+        let _db = TestDb::new("db_reserve");
+
+        let id = insert_post("concorrente").unwrap();
+
+        assert!(reserve_for_publish(id).unwrap().is_some(), "primeira reserva vence");
+        assert!(
+            reserve_for_publish(id).unwrap().is_none(),
+            "segunda reserva não deve vencer"
+        );
+        assert_eq!(
+            get_post(id).unwrap().unwrap().status,
+            PostStatus::Publishing
+        );
+    }
+
+    #[test]
+    fn release_publish_restores_previous_status() {
+        let _db = TestDb::new("db_release");
+
+        let id = insert_post("liberar").unwrap();
+        schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        assert!(reserve_for_publish(id).unwrap().is_some());
+        release_publish(id, PostStatus::Scheduled).unwrap();
+
+        let post = get_post(id).unwrap().unwrap();
+        assert_eq!(post.status, PostStatus::Scheduled);
+        assert!(post.scheduled_at.is_some());
+    }
+
+    #[test]
+    fn list_posts_filters_by_status_enum() {
+        let _db = TestDb::new("db_list");
+
+        let draft = insert_post("rascunho").unwrap();
+        let scheduled = insert_post("agendado").unwrap();
+        schedule_post(scheduled, Utc::now() + chrono::Duration::hours(1)).unwrap();
+
+        let drafts = list_posts(&[PostStatus::Draft]).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, draft);
+
+        let scheduled_posts = list_posts(&[PostStatus::Scheduled]).unwrap();
+        assert_eq!(scheduled_posts.len(), 1);
+        assert_eq!(scheduled_posts[0].id, scheduled);
     }
 }

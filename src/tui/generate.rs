@@ -7,7 +7,10 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::{ai, db, models::Post};
+use crate::{
+    ai, db,
+    models::{Post, PostStatus},
+};
 
 use super::{FOCUS, Flow, THEME};
 
@@ -112,7 +115,7 @@ impl GenerateApp {
                     let post = sel_state.selected().and_then(|i| posts.get(i)).cloned();
                     if let Some(p) = post {
                         self.history.push(("assistant".into(), p.content.clone()));
-                        if p.status == "posted" {
+                        if p.status == PostStatus::Posted {
                             // Reutilizar um publicado nunca sobrescreve o original:
                             // salvar cria um novo rascunho com o texto ajustado.
                             self.draft_id = None;
@@ -170,9 +173,9 @@ impl GenerateApp {
                 self.save_draft()?
             }
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                let posts = db::list_posts(&["draft", "scheduled"])?
+                let posts = db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled])?
                     .into_iter()
-                    .chain(db::list_posts(&["posted"])?)
+                    .chain(db::list_posts(&[PostStatus::Posted])?)
                     .collect::<Vec<_>>();
                 if posts.is_empty() {
                     self.status = "nenhum rascunho salvo ainda".into();
@@ -216,8 +219,10 @@ impl GenerateApp {
             .filter(|f| f.is_preference())
             .cloned()
             .collect();
-        let mut posts = db::list_posts(&["posted"]).unwrap_or_default();
-        posts.extend(db::list_posts(&["draft", "scheduled"]).unwrap_or_default());
+        let mut posts = db::list_posts(&[PostStatus::Posted]).unwrap_or_default();
+        posts.extend(
+            db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled]).unwrap_or_default(),
+        );
         let dossier = ai::build_dossier(
             &self.profile,
             &ai::select_facts(&request, &facts, ai::MAX_FACTS),
@@ -442,7 +447,12 @@ impl GenerateApp {
                         .chars()
                         .take(48)
                         .collect::<String>();
-                    ListItem::new(Line::from(format!(" #{:4} [{}] {}", p.id, p.status, first)))
+                    ListItem::new(Line::from(format!(
+                        " #{:4} [{}] {}",
+                        p.id,
+                        p.status.as_str(),
+                        first
+                    )))
                 })
                 .collect();
             f.render_stateful_widget(
@@ -506,7 +516,8 @@ mod tests {
 
         let original_id = db::insert_post("texto publicado original").unwrap();
         db::schedule_post(original_id, chrono::Utc::now() + Duration::hours(2)).unwrap();
-        db::mark_posted(original_id, "urn:li:share:123").unwrap();
+        assert!(db::reserve_for_publish(original_id).unwrap().is_some());
+        db::confirm_published(original_id, "urn:li:share:123").unwrap();
         let original = db::get_post(original_id).unwrap().unwrap();
 
         let mut app = GenerateApp::new();
@@ -530,13 +541,13 @@ mod tests {
         assert_ne!(new_id, original_id);
 
         let new_post = db::get_post(new_id).unwrap().unwrap();
-        assert_eq!(new_post.status, "draft");
+        assert_eq!(new_post.status, PostStatus::Draft);
         assert_eq!(new_post.content, "texto reescrito pela IA");
         assert!(new_post.linkedin_post_id.is_none());
 
         let after = db::get_post(original_id).unwrap().unwrap();
         assert_eq!(after.content, "texto publicado original");
-        assert_eq!(after.status, "posted");
+        assert_eq!(after.status, PostStatus::Posted);
         assert_eq!(after.linkedin_post_id, original.linkedin_post_id);
         assert_eq!(after.posted_at, original.posted_at);
     }
@@ -559,8 +570,8 @@ mod tests {
             .unwrap();
 
         let post = db::get_post(id).unwrap().unwrap();
-        assert_eq!(post.status, "draft");
+        assert_eq!(post.status, PostStatus::Draft);
         assert_eq!(post.content, "rascunho ajustado");
-        assert_eq!(db::list_posts(&["draft"]).unwrap().len(), 1);
+        assert_eq!(db::list_posts(&[PostStatus::Draft]).unwrap().len(), 1);
     }
 }

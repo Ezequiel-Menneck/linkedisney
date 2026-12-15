@@ -1,10 +1,47 @@
-use anyhow::{Context, Result};
+use std::fmt;
+
 use serde_json::json;
 
 use crate::models::Config;
 
 /// Limite de caracteres aceitos pelo LinkedIn em post de texto.
 pub const MAX_COMMENTARY_CHARS: usize = 3000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishErrorKind {
+    /// Falha que garante que nada foi publicado (validação local, HTTP 4xx).
+    Definitive,
+    /// Não é possível afirmar se o LinkedIn publicou (timeout, conexão, 5xx).
+    Uncertain,
+}
+
+#[derive(Debug)]
+pub struct PublishError {
+    kind: PublishErrorKind,
+    message: String,
+}
+
+impl PublishError {
+    pub fn definitive(message: impl Into<String>) -> Self {
+        Self { kind: PublishErrorKind::Definitive, message: message.into() }
+    }
+
+    pub fn uncertain(message: impl Into<String>) -> Self {
+        Self { kind: PublishErrorKind::Uncertain, message: message.into() }
+    }
+
+    pub fn is_definitive(&self) -> bool {
+        self.kind == PublishErrorKind::Definitive
+    }
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PublishError {}
 
 /// Normalização conservadora do commentary antes de publicar:
 /// - remove cercas de código Markdown acidentais (``` ou ```linguagem) sem
@@ -66,18 +103,20 @@ fn escape_little_text(s: &str) -> String {
     out
 }
 
-pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String> {
+pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, PublishError> {
     // normaliza artefatos de Markdown e valida limites antes de ir pra API
     let content = normalize_commentary(content);
     if content.trim().is_empty() {
-        anyhow::bail!("conteúdo do post vazio após normalização");
+        return Err(PublishError::definitive(
+            "conteúdo do post vazio após normalização",
+        ));
     }
     if content.chars().count() > MAX_COMMENTARY_CHARS {
-        anyhow::bail!(
+        return Err(PublishError::definitive(format!(
             "post excede o limite da API do LinkedIn ({} > {} caracteres)",
             content.chars().count(),
             MAX_COMMENTARY_CHARS
-        );
+        )));
     }
     let url = "https://api.linkedin.com/rest/posts";
     let body = json!({
@@ -101,15 +140,22 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String> {
         .json(&body)
         .send()
         .await
-        .context("request to LinkedIn API failed")?;
+        .map_err(|e| {
+            PublishError::uncertain(format!("request to LinkedIn API failed: {e}"))
+        })?;
 
     let status = resp.status();
     let resp_h = resp.headers().clone();
-    let text = resp.text().await?;
+    let text = resp.text().await.unwrap_or_default();
 
     if !status.is_success() {
         crate::log::error(&format!("linkedin: {status}: {text}"));
-        anyhow::bail!("LinkedIn API error ({status}): {text}");
+        let message = format!("LinkedIn API error ({status}): {text}");
+        return Err(if status.is_client_error() {
+            PublishError::definitive(message)
+        } else {
+            PublishError::uncertain(message)
+        });
     }
     let post_id = resp_h
         .get("x-restli-id")
