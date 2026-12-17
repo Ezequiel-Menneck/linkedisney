@@ -24,14 +24,17 @@ pub const LINKEDIN_API_VERSION_DEFAULT: &str = "202608";
 impl Config {
     pub fn from_env() -> Self {
         fn nonempty(name: &str) -> Option<String> {
-            std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
         }
 
         Self {
             ai_api_key: nonempty("AI_API_KEY")
                 .or_else(|| nonempty("OPENAI_API_KEY"))
                 .unwrap_or_default(),
-            ai_base_url: nonempty("AI_BASE_URL").unwrap_or_else(|| "https://api.openai.com/v1".into()),
+            ai_base_url: nonempty("AI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com/v1".into()),
             ai_model: nonempty("AI_MODEL").unwrap_or_else(|| "gpt-4o-mini".into()),
             li_client_id: nonempty("LINKEDIN_CLIENT_ID").unwrap_or_default(),
             li_client_secret: nonempty("LINKEDIN_CLIENT_SECRET").unwrap_or_default(),
