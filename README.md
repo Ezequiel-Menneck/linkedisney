@@ -16,6 +16,14 @@ Forneça as credenciais no ambiente ou carregue um arquivo explícito com `--env
 - Login OAuth — `LINKEDIN_CLIENT_ID` e `LINKEDIN_CLIENT_SECRET`
 - Publicação — `LINKEDIN_ACCESS_TOKEN`. Defina também `LINKEDIN_AUTHOR_URN` se ainda não houver um URN nas preferências.
 
+Se a chave de IA já estiver no `.env` do projeto, abra o Generate a partir dessa pasta com:
+
+```sh
+cargo run -- --env-file .env generate
+```
+
+Para abrir o menu principal, omita `generate`. Se você usa o binário instalado, substitua `cargo run --` por `linkedisney-rust`.
+
 Para fazer login em um shell compatível com POSIX, capture o token sem exibi-lo no terminal. O comando grava o URN nas preferências e envia o token para stdout.
 
 ```sh
