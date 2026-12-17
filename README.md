@@ -8,26 +8,26 @@ O Linkedisney guarda o perfil, a base de conhecimento e os posts no diretório d
 
 Use `linkedisney-rust --workspace /caminho/do/projeto configure` para guardar os dados em `/caminho/do/projeto/.linkedisney`. Use a mesma opção nos demais comandos para acessar esse perfil. Em Unix, a CLI restringe o diretório a `0700` e os arquivos locais a `0600`. No Windows, o armazenamento herda as permissões da pasta pai. Ao usar um workspace no Windows, escolha uma pasta com acesso restrito à sua conta.
 
-## Credenciais
+## Configuração no .env
 
-Forneça as credenciais no ambiente ou carregue um arquivo explícito com `--env-file /caminho/privado/credenciais.env`. Restrinja o acesso a esse arquivo. Variáveis já presentes no ambiente têm precedência.
+Copie o exemplo versionado para um arquivo privado e preencha as variáveis que você usa.
 
-- IA — `AI_API_KEY` ou `OPENAI_API_KEY`
-- Login OAuth — `LINKEDIN_CLIENT_ID` e `LINKEDIN_CLIENT_SECRET`
-- Publicação — `LINKEDIN_ACCESS_TOKEN`. Defina também `LINKEDIN_AUTHOR_URN` se ainda não houver um URN nas preferências.
+```sh
+cp -n .env.local .env
+chmod 600 .env
+cargo run -- generate
+```
 
-Para fazer login em um shell compatível com POSIX, capture o token sem exibi-lo no terminal. O comando grava o URN nas preferências e envia o token para stdout.
+A CLI carrega o `.env` do diretório atual. Use `--env-file /caminho/privado/.env` para indicar outro arquivo. Variáveis já presentes no ambiente têm precedência.
+
+- IA — `AI_API_KEY` ou `OPENAI_API_KEY`, com `AI_BASE_URL` e `AI_MODEL` opcionais.
+- Login OAuth — `LINKEDIN_CLIENT_ID` e `LINKEDIN_CLIENT_SECRET`.
+- Publicação — `LINKEDIN_ACCESS_TOKEN` e `LINKEDIN_AUTHOR_URN`. A versão da API pode ser ajustada com `LINKEDIN_API_VERSION`.
+
+As abas IA e LinkedIn de Configure mostram os valores em uso. Para alterá-los, edite o `.env` e reabra a CLI. Perfil, Base e posts ficam no SQLite.
+
+Para capturar o token sem exibi-lo no terminal, use um shell compatível com POSIX. O login mostra o `LINKEDIN_AUTHOR_URN` para você colocar no `.env`.
 
 ```sh
 LINKEDIN_ACCESS_TOKEN="$(linkedisney-rust login --print-token)" && export LINKEDIN_ACCESS_TOKEN
 ```
-
-## Importar dados antigos
-
-Antes de usar o novo destino, indique a pasta `.linkedisney` legada que contém o banco, a configuração ou ambos.
-
-```sh
-linkedisney-rust import /caminho/do/projeto-antigo/.linkedisney
-```
-
-A importação preserva a origem, descarta as credenciais do JSON na cópia e recusa destinos existentes. Para importar em outro workspace, use `--workspace /caminho/do/novo-projeto`. Se houver erro de acesso, corrija as permissões do destino ou escolha um workspace gravável e execute a importação novamente.

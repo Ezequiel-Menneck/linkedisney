@@ -44,7 +44,10 @@ fn make_state() -> String {
 
 /// Grip do redirect: env override útil p/ homologar sem rebuild
 fn redirect_uri() -> String {
-    std::env::var("LINKEDIN_REDIRECT_URI").unwrap_or_else(|_| crate::models::OAUTH_REDIRECT_URI.into())
+    std::env::var("LINKEDIN_REDIRECT_URI")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| crate::models::OAUTH_REDIRECT_URI.into())
 }
 
 fn open_browser(url: &str) {

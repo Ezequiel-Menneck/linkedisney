@@ -14,6 +14,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
     style::{Color, Modifier, Style},
+    widgets::{Paragraph, Wrap},
     Terminal,
 };
 use tokio::sync::mpsc;
@@ -164,6 +165,55 @@ pub fn wrapped_end(text: &str, width: usize) -> (usize, usize) {
 }
 
 pub type CursorPos = (u16, u16);
+
+#[derive(Default)]
+struct TextScroll {
+    row: usize,
+    last: usize,
+    page: usize,
+}
+
+impl TextScroll {
+    fn follow_end(&mut self) {
+        self.row = usize::MAX;
+    }
+
+    fn handle(&mut self, key: KeyCode) -> bool {
+        let row = self.row.min(self.last);
+        self.row = match key {
+            KeyCode::Up => row.saturating_sub(1),
+            KeyCode::Down => row.saturating_add(1),
+            KeyCode::PageUp => row.saturating_sub(self.page),
+            KeyCode::PageDown => row.saturating_add(self.page),
+            KeyCode::Home => 0,
+            KeyCode::End => usize::MAX,
+            _ => return false,
+        };
+        if matches!(key, KeyCode::Down | KeyCode::PageDown) && self.row >= self.last {
+            self.follow_end();
+        }
+        true
+    }
+
+    fn reveal(&mut self, row: usize, height: u16) {
+        self.row = self.row.min(self.last)
+            .clamp(row.saturating_sub(usize::from(height).saturating_sub(1)), row);
+    }
+
+    fn render(&mut self, frame: &mut ratatui::Frame, paragraph: Paragraph<'_>, area: Rect) {
+        self.page = usize::from(area.height).max(1);
+        self.last = paragraph.line_count(area.width).saturating_sub(self.page);
+        if self.row != usize::MAX {
+            self.row = self.row.min(self.last);
+        }
+        let row = self.row.min(self.last).min(u16::MAX as usize) as u16;
+        frame.render_widget(paragraph.scroll((row, 0)), area);
+    }
+}
+
+fn wrapped_paragraph<'a>(text: impl Into<ratatui::text::Text<'a>>) -> Paragraph<'a> {
+    Paragraph::new(text).wrap(Wrap { trim: false })
+}
 
 // ---------- toasts (mensagens temporárias em card) ----------
 

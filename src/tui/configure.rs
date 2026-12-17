@@ -3,8 +3,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, Paragraph, Tabs, Wrap},
+    text::{Line, Text},
+    widgets::{Block, Borders, Paragraph, Tabs},
 };
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     models::{Config, Profile, Fact, FACT, PREF},
 };
 
-use super::{Flow, FOCUS, THEME};
+use super::{Flow, FOCUS, THEME, TextScroll, wrapped_paragraph};
 
 const TABS: [&str; 4] = ["Perfil", "IA", "LinkedIn", "Base"];
 
@@ -38,10 +38,14 @@ pub struct ConfigureApp {
     cfg: Config,
     tab: usize,
     field: usize,
+    first_field: usize,
+    field_scroll: TextScroll,
     editing: bool,
     /// aba Base: registros de conhecimento + estado de edição/lista
     facts: Vec<Fact>,
     fact_sel: usize,
+    base_scroll: TextScroll,
+    reveal_fact: bool,
     fact_edit: Option<(usize, bool)>, // (índice, editando temas?)
     fact_new: bool,
     status: String,
@@ -53,12 +57,16 @@ impl ConfigureApp {
     pub fn new() -> Result<Self> {
         Ok(Self {
             profile: db::load_profile()?,
-            cfg: db::load_config()?,
+            cfg: Config::from_env(),
             tab: 0,
             field: 0,
+            first_field: 0,
+            field_scroll: TextScroll::default(),
             editing: false,
             facts: db::list_facts()?,
             fact_sel: 0,
+            base_scroll: TextScroll::default(),
+            reveal_fact: true,
             fact_edit: None,
             fact_new: false,
             status: String::new(),
@@ -105,18 +113,27 @@ impl ConfigureApp {
             return Ok(Flow::Exit);
         }
         let n_fields = self.fields_len();
-        if self.editing && self.tab != 3 {
+        if self.editing {
+            if self.field_scroll.handle(k.code) {
+                return Ok(Flow::Continue);
+            }
             match k.code {
-                KeyCode::Esc => self.editing = false,
+                KeyCode::Esc => {
+                    self.editing = false;
+                    self.field_scroll = TextScroll::default();
+                }
                 KeyCode::Enter => {
                     self.editing = false;
                     self.field = (self.field + 1) % n_fields;
+                    self.field_scroll = TextScroll::default();
                 }
                 KeyCode::Backspace => {
                     self.value_mut().pop();
+                    self.field_scroll.follow_end();
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                     self.value_mut().push(c);
+                    self.field_scroll.follow_end();
                 }
                 KeyCode::Char('s') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
                     self.save()?;
@@ -129,6 +146,11 @@ impl ConfigureApp {
         if self.tab == 3 {
             return self.handle_base(k);
         }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
+            self.field_scroll.handle(k.code);
+            return Ok(Flow::Continue);
+        }
+        let previous_field = (self.tab, self.field);
         match k.code {
             KeyCode::Char('q') | KeyCode::Esc => {
                 self.save()?;
@@ -138,7 +160,10 @@ impl ConfigureApp {
                 self.save()?;
                 super::toast_set(&mut self.toast, "salvo!");
             }
-            KeyCode::Enter => self.editing = true,
+            KeyCode::Enter if self.tab == 0 => {
+                self.editing = true;
+                self.field_scroll.follow_end();
+            }
             KeyCode::Tab | KeyCode::Right => {
                 self.tab = (self.tab + 1) % TABS.len();
                 self.field = 0;
@@ -151,11 +176,20 @@ impl ConfigureApp {
             KeyCode::Up => self.field = (self.field + n_fields - 1) % n_fields,
             _ => {}
         }
+        if (self.tab, self.field) != previous_field {
+            self.field_scroll = TextScroll::default();
+        }
         Ok(Flow::Continue)
     }
 
     /// Aba Base: navega lista de registros, adiciona/edita/exclui fatos e preferências.
     fn handle_base(&mut self, k: KeyEvent) -> Result<Flow> {
+        let reading = matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End);
+        if (reading || self.fact_edit.is_some()) && self.base_scroll.handle(k.code) {
+            self.reveal_fact = false;
+            return Ok(Flow::Continue);
+        }
+        self.reveal_fact = true;
         if let Some((idx, topics_mode)) = self.fact_edit {
             let fact = match self.facts.get_mut(idx) {
                 Some(f) => f,
@@ -259,24 +293,17 @@ impl ConfigureApp {
     }
 
     fn value_mut(&mut self) -> &mut String {
-        match self.tab {
-            0 => match self.field {
-                0 => &mut self.profile.name,
-                1 => &mut self.profile.role,
-                2 => &mut self.profile.bio,
-                3 => &mut self.profile.industry,
-                4 => &mut self.profile.audience,
-                5 => &mut self.profile.topics,
-                6 => &mut self.profile.tone,
-                7 => &mut self.profile.language,
-                8 => &mut self.profile.voice_prefs,
-                _ => &mut self.profile.goals,
-            },
-            1 => match self.field {
-                0 => &mut self.cfg.ai_base_url,
-                _ => &mut self.cfg.ai_model,
-            },
-            _ => &mut self.cfg.linkedin_author_urn,
+        match self.field {
+            0 => &mut self.profile.name,
+            1 => &mut self.profile.role,
+            2 => &mut self.profile.bio,
+            3 => &mut self.profile.industry,
+            4 => &mut self.profile.audience,
+            5 => &mut self.profile.topics,
+            6 => &mut self.profile.tone,
+            7 => &mut self.profile.language,
+            8 => &mut self.profile.voice_prefs,
+            _ => &mut self.profile.goals,
         }
     }
 
@@ -303,9 +330,7 @@ impl ConfigureApp {
     }
 
     fn save(&self) -> Result<()> {
-        db::save_profile(&self.profile)?;
-        db::save_config(&self.cfg)?;
-        Ok(())
+        db::save_profile(&self.profile)
     }
 
     pub fn render(&mut self, f: &mut ratatui::Frame) -> Option<super::CursorPos> {
@@ -347,19 +372,32 @@ impl ConfigureApp {
             (names, vals)
         };
 
-        let rows = Layout::vertical(
-            names.iter().map(|_| Constraint::Length(3)).collect::<Vec<_>>(),
-        ).split(chunks[1]);
-        for (i, (name, val)) in names.iter().zip(values.iter()).enumerate() {
+        let visible = usize::from((chunks[1].height / 3).max(1)).min(names.len());
+        self.first_field = self.first_field
+            .clamp((self.field + 1).saturating_sub(visible), self.field)
+            .min(names.len() - visible);
+        for (row, i) in (self.first_field..self.first_field + visible).enumerate() {
+            let name = &names[i];
+            let val = &values[i];
+            let field_area = Rect {
+                y: chunks[1].y + row as u16 * 3,
+                height: chunks[1].height.min(3),
+                ..chunks[1]
+            };
             let selected = i == self.field && self.editing;
             let title = format!(" {name} ");
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(title)
                 .style(if i == self.field { Style::default().fg(FOCUS).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Reset) });
-            f.render_widget(Paragraph::new(Line::from(val.clone())).block(block), rows[i]);
+            let inner = block.inner(field_area);
+            f.render_widget(block, field_area);
+            if i == self.field {
+                self.field_scroll.render(f, wrapped_paragraph(val.as_str()), inner);
+            } else {
+                f.render_widget(wrapped_paragraph(val.as_str()), inner);
+            }
             if selected {
-                let inner = Rect { x: rows[i].x + 1, y: rows[i].y + 1, width: rows[i].width.saturating_sub(2), height: 1 };
                 let content_len = val.chars().count();
                 let (dy, dx) = super::wrapped_end(val, inner.width as usize);
                 cursor = Some((inner.x + (dx as u16).min(inner.width.saturating_sub(1)), inner.y + (dy as u16).min(2)));
@@ -369,21 +407,24 @@ impl ConfigureApp {
 
         let hint = match self.tab {
             0 => "informe aqui quem você é — a IA usa esses campos para gerar seus posts",
-            1 => "defina AI_API_KEY ou OPENAI_API_KEY no ambiente",
-            2 => "defina LINKEDIN_ACCESS_TOKEN no ambiente",
+            1 => "configure a IA no .env",
+            2 => "configure o LinkedIn no .env",
             _ => "",
         };
         let status = if self.status.is_empty() { hint.to_string() } else { self.status.clone() };
-        f.render_widget(
-            Paragraph::new(super::help_line(&[
+        let controls = if self.tab == 0 {
+            super::help_line(&[
                 ("←/→", "tab"),
                 ("↑/↓", "campo"),
+                ("PgUp/PgDn", "texto"),
                 ("Enter", "editar"),
                 ("Ctrl+S", "salvar"),
                 ("Esc", "salvar e voltar"),
-            ]) + &format!("   {status}")),
-            chunks[2],
-        );
+            ])
+        } else {
+            super::help_line(&[("←/→", "tab"), ("↑/↓", "campo"), ("PgUp/PgDn", "texto"), ("Esc", "voltar")])
+        };
+        f.render_widget(Paragraph::new(format!("{controls}   {status}")), chunks[2]);
         cursor
     }
 }
@@ -413,35 +454,46 @@ impl ConfigureApp {
         f.render_widget(block, chunks[1]);
 
         let mut lines: Vec<Line> = vec![];
+        let mut wrapped_rows = 0;
+        let mut selected_row = 0;
         if self.facts.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from("  nada aqui ainda — A adiciona um fato, P adiciona uma preferência"));
         }
         for (i, fact) in self.facts.iter().enumerate() {
             let tag = if fact.is_preference() { "pref " } else { "fato " };
-            let caret = if Some((i, false)) == self.fact_edit || Some((i, true)) == self.fact_edit {
-                if super::blink_on() { "│" } else { "" }
-            } else {
-                ""
-            };
-            let display = format!(" {tag} {}{}", fact.content, caret);
-            let mut line = Line::from(display);
-            if let Some((selected, _)) = self.fact_edit {
-                if i == selected {
-                    line.style = Style::default().fg(FOCUS).add_modifier(Modifier::BOLD);
-                }
+            let caret = if super::blink_on() { "│" } else { " " };
+            let content_caret = if self.fact_edit == Some((i, false)) { caret } else { "" };
+            let topics_caret = if self.fact_edit == Some((i, true)) { caret } else { "" };
+            let content_style = if self.fact_edit.is_some_and(|(selected, _)| i == selected) {
+                Style::default().fg(FOCUS).add_modifier(Modifier::BOLD)
             } else if i == self.fact_sel {
-                line.style = Style::default().bg(THEME).fg(Color::Black);
-            }
-            lines.push(line);
-            if !fact.topics.is_empty() {
-                lines.push(Line::from(format!("      temas: {}", fact.topics)));
+                Style::default().bg(THEME).fg(Color::Black)
+            } else {
+                Style::default()
+            };
+            let content = Text::from(format!(" {tag} {}{content_caret}", fact.content));
+            let topics = (!fact.topics.is_empty() || !topics_caret.is_empty())
+                .then(|| Text::from(format!("      temas: {}{topics_caret}", fact.topics)));
+            for (topics_mode, text) in std::iter::once((false, content))
+                .chain(topics.map(|text| (true, text)))
+            {
+                if self.reveal_fact && i <= self.fact_sel {
+                    if i == self.fact_sel && !topics_mode {
+                        selected_row = wrapped_rows;
+                    }
+                    wrapped_rows += wrapped_paragraph(text.clone()).line_count(inner.width);
+                    if self.fact_edit == Some((i, topics_mode)) {
+                        selected_row = wrapped_rows.saturating_sub(1);
+                    }
+                }
+                lines.extend(text.into_iter().map(|line| line.style(content_style)));
             }
         }
-        f.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }),
-            inner,
-        );
+        if self.reveal_fact {
+            self.base_scroll.reveal(selected_row, inner.height);
+        }
+        self.base_scroll.render(f, wrapped_paragraph(lines), inner);
 
         let extra = match self.fact_edit {
             Some(_) => " (Enter confirma · Esc cancela)",
@@ -450,6 +502,7 @@ impl ConfigureApp {
         let status = format!(
             "{}",
             super::help_line(&[
+                ("↑/↓ · PgUp/PgDn", "navegar"),
                 ("A", "novo fato"),
                 ("P", "nova preferência"),
                 ("Enter", "editar conteúdo"),
@@ -460,5 +513,40 @@ impl ConfigureApp {
         );
         f.render_widget(Paragraph::new(status), chunks[2]);
         cursor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::test_support::TestDb;
+    use crossterm::event::KeyModifiers;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn configure_keeps_offscreen_fields_and_facts_reachable() {
+        let _db = TestDb::new("configure_scroll");
+        for _ in 0..10 {
+            db::insert_fact(FACT, "registro anterior", "").unwrap();
+        }
+        db::insert_fact(FACT, "ÚLTIMO REGISTRO", "").unwrap();
+        let mut app = ConfigureApp::new().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        let mut screen = |app: &mut ConfigureApp| {
+            terminal.draw(|frame| { app.render(frame); }).unwrap();
+            terminal.backend().buffer().content.iter()
+                .map(|cell| cell.symbol()).collect::<String>()
+        };
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        assert!(!screen(&mut app).contains(" objetivos "));
+        app.handle_event(key(KeyCode::Up)).unwrap();
+        assert!(screen(&mut app).contains(" objetivos "));
+        app.handle_event(key(KeyCode::Left)).unwrap();
+        screen(&mut app);
+        app.handle_event(key(KeyCode::End)).unwrap();
+        assert!(screen(&mut app).contains("ÚLTIMO REGISTRO"));
+        app.handle_event(key(KeyCode::Home)).unwrap();
+        assert!(!screen(&mut app).contains("ÚLTIMO REGISTRO"));
     }
 }

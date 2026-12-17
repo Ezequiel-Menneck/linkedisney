@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 
 use crate::{
@@ -12,12 +12,14 @@ use crate::{
     models::{Post, PostStatus},
 };
 
-use super::{FOCUS, Flow, THEME};
+use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 pub struct GenerateApp {
     cfg: crate::models::Config,
     profile: crate::models::Profile,
     history: Vec<(String, String)>,
+    history_scroll: TextScroll,
+    input_scroll: TextScroll,
     input: String,
     draft_id: Option<i64>,
     status: String,
@@ -33,8 +35,10 @@ pub struct GenerateApp {
 
 impl GenerateApp {
     pub fn new() -> Result<Self> {
+        let mut history_scroll = TextScroll::default();
+        history_scroll.follow_end();
         Ok(Self {
-            cfg: db::load_config()?.resolved(),
+            cfg: crate::models::Config::from_env(),
             profile: db::load_profile()?,
             history: vec![(
                 "assistant".into(),
@@ -42,6 +46,8 @@ impl GenerateApp {
                  falar na sua área? Pode jogar um rascunho a gente vai refinando até ficar no ponto."
                     .into(),
             )],
+            history_scroll,
+            input_scroll: TextScroll::default(),
             input: String::new(),
             draft_id: None,
             status: String::new(),
@@ -115,6 +121,7 @@ impl GenerateApp {
                     let post = sel_state.selected().and_then(|i| posts.get(i)).cloned();
                     if let Some(p) = post {
                         self.history.push(("assistant".into(), p.content.clone()));
+                        self.history_scroll.follow_end();
                         if p.status == PostStatus::Posted {
                             // Reutilizar um publicado nunca sobrescreve o original:
                             // salvar cria um novo rascunho com o texto ajustado.
@@ -138,6 +145,15 @@ impl GenerateApp {
                 }
                 _ => {}
             }
+            return Ok(Flow::Continue);
+        }
+        if !self.exit_confirm
+            && k.modifiers.contains(KeyModifiers::SHIFT)
+            && self.input_scroll.handle(k.code)
+        {
+            return Ok(Flow::Continue);
+        }
+        if !self.exit_confirm && self.history_scroll.handle(k.code) {
             return Ok(Flow::Continue);
         }
         if self.busy {
@@ -185,8 +201,12 @@ impl GenerateApp {
             }
             KeyCode::Backspace => {
                 self.input.pop();
+                self.input_scroll.follow_end();
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => self.input.push(c),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.input.push(c);
+                self.input_scroll.follow_end();
+            }
             _ => {}
         }
         Ok(Flow::Continue)
@@ -204,11 +224,12 @@ impl GenerateApp {
         if !self.cfg.ai_ready() {
             super::toast_set(
                 &mut self.toast,
-                "defina AI_API_KEY ou OPENAI_API_KEY antes de gerar",
+                "Chave de IA ausente. Defina AI_API_KEY no .env e reabra.",
             );
             return Ok(());
         }
         self.history.push(("user".into(), self.input.clone()));
+        self.history_scroll.follow_end();
         let request = std::mem::take(&mut self.input);
         self.busy = true;
         let cfg = self.cfg.clone();
@@ -365,7 +386,7 @@ impl GenerateApp {
                 Line::from(if role == "user" { "você" } else { "IA" })
                     .style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
             );
-            for l in Text::from(msg.clone()) {
+            for l in Text::from(msg.as_str()) {
                 lines.push(l);
             }
         }
@@ -380,22 +401,17 @@ impl GenerateApp {
                 ),
             );
         }
-        let visible = inner.height.max(1) as usize;
-        let skip = lines.len().saturating_sub(visible);
-        f.render_widget(
-            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>())
-                .wrap(Wrap { trim: false }),
-            inner,
-        );
+        self.history_scroll.render(f, wrapped_paragraph(lines), inner);
 
         let bottom = Rect {
             y: chat.y + chat.height,
-            height: 6,
+            height: area.height - chat.height,
             ..area
         };
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(bottom);
         let status = if self.status.is_empty() {
             super::help_line(&[
+                ("↑/↓ · PgUp/PgDn", "histórico"),
                 ("Enter", "enviar"),
                 ("Ctrl+O", "abrir rascunho"),
                 ("Ctrl+F", "salvar"),
@@ -405,20 +421,15 @@ impl GenerateApp {
             self.status.clone()
         };
         f.render_widget(Paragraph::new(status), chunks[0]);
-        let caret = if self.blink && !self.busy { "│" } else { "" };
-        let input_inner = Block::default()
+        let caret = if self.blink && !self.busy { "│" } else { " " };
+        let input_block = Block::default()
             .borders(Borders::ALL)
-            .title("fale com a IA (Enter envia)")
-            .inner(chunks[1]);
-        f.render_widget(
-            Paragraph::new(format!("{}{}", self.input, caret))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title("fale com a IA (Enter envia)"),
-                )
-                .wrap(Wrap { trim: false }),
-            chunks[1],
+            .title(" fale com a IA (Enter envia) ")
+            .title_bottom(" Shift+PgUp/PgDn: rolar entrada ");
+        let input_inner = input_block.inner(chunks[1]);
+        f.render_widget(input_block, chunks[1]);
+        self.input_scroll.render(
+            f, wrapped_paragraph(format!("{}{}", self.input, caret)), input_inner,
         );
         if !self.input.is_empty() {
             let w = input_inner.width as usize;
@@ -508,6 +519,33 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn wrapped_history_can_be_read_while_waiting_for_ai() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _db = TestDb::new("generate_scroll");
+        let mut app = GenerateApp::new().unwrap();
+        app.history = vec![(
+            "assistant".into(),
+            format!("INÍCIO {} FINAL", "texto ".repeat(50)),
+        )];
+        app.busy = true;
+        let mut terminal = Terminal::new(TestBackend::new(32, 15)).unwrap();
+        let mut screen = |app: &mut GenerateApp| {
+            terminal.draw(|frame| { app.render(frame); }).unwrap();
+            terminal.backend().buffer().content.iter()
+                .map(|cell| cell.symbol()).collect::<String>()
+        };
+
+        assert!(screen(&mut app).contains("FINAL"));
+        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE)).unwrap();
+        assert!(screen(&mut app).contains("INÍCIO"));
+        app.history.push(("assistant".into(), "RESPOSTA NOVA".into()));
+        assert!(screen(&mut app).contains("INÍCIO"));
+        app.handle_event(key(KeyCode::End, KeyModifiers::NONE)).unwrap();
+        assert!(screen(&mut app).contains("RESPOSTA NOVA"));
     }
 
     #[test]

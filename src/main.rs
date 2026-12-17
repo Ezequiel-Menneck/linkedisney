@@ -6,9 +6,9 @@ mod log;
 mod models;
 mod tui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -21,7 +21,7 @@ struct Cli {
     /// Guarda dados em DIRETÓRIO/.linkedisney
     #[arg(long, global = true, value_name = "DIRETÓRIO")]
     workspace: Option<PathBuf>,
-    /// Carrega variáveis de um arquivo indicado explicitamente
+    /// Usa este arquivo em vez do .env do diretório atual
     #[arg(long, global = true, value_name = "ARQUIVO")]
     env_file: Option<PathBuf>,
     #[command(subcommand)]
@@ -42,11 +42,6 @@ enum Commands {
         #[arg(long, required = true)]
         print_token: bool,
     },
-    /// Importa o banco e as preferências de uma pasta .linkedisney legada
-    Import {
-        #[arg(value_name = "DIRETÓRIO")]
-        source: PathBuf,
-    },
 }
 
 fn main() {
@@ -57,34 +52,36 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    if let Some(path) = cli.env_file {
-        dotenvy::from_path(&path)
-            .map_err(|_| anyhow::anyhow!("falha ao carregar variáveis de {}", path.display()))?;
-    }
     db::init(cli.workspace.as_deref())?;
+    if let Some(path) = cli.env_file {
+        load_env(&path, true)?;
+    } else {
+        load_env(Path::new(".env"), false)?;
+    }
     match cli.command {
         None => tui::hub::HubApp::new().run(),
         Some(Commands::Configure) => tui::ConfigureApp::new()?.run(),
         Some(Commands::Generate) => tui::GenerateApp::new()?.run(),
         Some(Commands::Post) => tui::PostApp::new()?.run(),
         Some(Commands::Login { .. }) => do_login(),
-        Some(Commands::Import { source }) => {
-            let dest = db::import_legacy(&source)?;
-            println!("dados importados para {}", dest.display());
+    }
+}
+
+fn load_env(path: &Path, required: bool) -> Result<()> {
+    match dotenvy::from_path(path) {
+        Ok(()) => Ok(()),
+        Err(dotenvy::Error::Io(error)) if !required && error.kind() == std::io::ErrorKind::NotFound => {
             Ok(())
         }
+        Err(_) => anyhow::bail!("falha ao carregar variáveis de {}", path.display()),
     }
 }
 
 fn do_login() -> Result<()> {
-    let mut cfg = db::load_config()?;
-    let logged = tui::block_on(auth::login(&cfg.clone().resolved()))?;
-    cfg.linkedin_author_urn = logged.author_urn;
-    db::save_config(&cfg).context("falha ao salvar o author URN")?;
-    eprintln!(
-        "conectado como {} · urn: {} · token expira em {}s",
-        logged.name, cfg.linkedin_author_urn, logged.expires_in,
-    );
+    let cfg = models::Config::from_env();
+    let logged = tui::block_on(auth::login(&cfg))?;
+    eprintln!("conectado como {} · token expira em {}s", logged.name, logged.expires_in);
+    eprintln!("Defina no .env: LINKEDIN_AUTHOR_URN={}", logged.author_urn);
     println!("{}", logged.access_token);
     Ok(())
 }

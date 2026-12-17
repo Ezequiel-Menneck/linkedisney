@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::models::{Post, PostStatus};
 
-use super::{Flow, FOCUS, THEME};
+use super::{Flow, FOCUS, THEME, TextScroll, wrapped_paragraph};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -32,6 +32,7 @@ pub struct PostApp {
     confirming_action: Option<(i64, &'static str)>,
     detail: Option<Post>,
     editor: Option<(i64, String)>,
+    content_scroll: TextScroll,
     editor_confirm: bool,
     pub(super) toast: super::ToastState,
     pub(super) blink: bool,
@@ -40,7 +41,7 @@ pub struct PostApp {
 impl PostApp {
     pub fn new() -> Result<Self> {
         let mut app = Self {
-            cfg: crate::db::load_config()?.resolved(),
+            cfg: crate::models::Config::from_env(),
             filter: Filter::Ready,
             posts: vec![],
             list: ListState::default(),
@@ -50,6 +51,7 @@ impl PostApp {
             confirming_action: None,
             detail: None,
             editor: None,
+            content_scroll: TextScroll::default(),
             editor_confirm: false,
             toast: None,
             blink: true,
@@ -119,6 +121,9 @@ impl PostApp {
             return Ok(Flow::Continue);
         }
         if let Some((_id, text)) = &mut self.editor {
+            if self.content_scroll.handle(k.code) {
+                return Ok(Flow::Continue);
+            }
             match k.code {
                 KeyCode::Esc => self.editor_confirm = true,
                 KeyCode::Enter => {
@@ -126,14 +131,17 @@ impl PostApp {
                         super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
                     } else {
                         text.push('\n');
+                        self.content_scroll.follow_end();
                     }
                 }
                 KeyCode::Backspace => {
                     text.pop();
+                    self.content_scroll.follow_end();
                 }
                 KeyCode::Char(c) => {
                     if text.chars().count() < 2000 {
                         text.push(c);
+                        self.content_scroll.follow_end();
                     } else {
                         super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
                     }
@@ -233,6 +241,9 @@ impl PostApp {
             return Ok(Flow::Continue);
         }
         if self.detail.is_some() {
+            if self.content_scroll.handle(k.code) {
+                return Ok(Flow::Continue);
+            }
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.detail = None,
                 KeyCode::Char('p') => {
@@ -251,6 +262,7 @@ impl PostApp {
                     if let Some(d) = self.detail.clone() {
                         if d.status.is_open() {
                             self.editor = Some((d.id, d.content.clone()));
+                            self.content_scroll.follow_end();
                             self.detail = None;
                         } else {
                             super::toast_set(&mut self.toast, "post publicado não pode ser editado");
@@ -313,6 +325,7 @@ impl PostApp {
             }
             KeyCode::Enter => {
                 self.detail = self.list.selected().and_then(|i| self.posts.get(i)).cloned();
+                self.content_scroll = TextScroll::default();
             }
             KeyCode::Char('p') => {
                 if let Some(p) = self.selected_post() {
@@ -342,6 +355,7 @@ impl PostApp {
                 if let Some(p) = self.selected_post() {
                     if p.status.is_open() {
                         self.editor = Some((p.id, p.content.clone()));
+                        self.content_scroll.follow_end();
                     } else {
                         super::toast_set(&mut self.toast, "post publicado não pode ser editado");
                     }
@@ -691,10 +705,7 @@ impl PostApp {
         let inner = block.inner(rect);
         f.render_widget(Clear, rect);
         f.render_widget(block, rect);
-        f.render_widget(
-            Paragraph::new(post.content.clone()).wrap(Wrap { trim: false }),
-            inner,
-        );
+        self.content_scroll.render(f, wrapped_paragraph(post.content.as_str()), inner);
     }
 
     fn render_editor_raw(&mut self, f: &mut ratatui::Frame, id: i64, text: &str) -> Option<super::CursorPos> {
@@ -702,16 +713,14 @@ impl PostApp {
         let rect = super::centered(area, area.width.saturating_sub(10), area.height.saturating_sub(6));
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" editando post ##{id} — Esc: salvar/descartar · Enter: nova linha · {}/2000 chars ", text.chars().count()))
+            .title(format!(" editando post ##{id} · {}/2000 chars ", text.chars().count()))
+            .title_bottom(" ↑/↓ · PgUp/PgDn: rolar · Enter: nova linha · Esc: salvar/descartar ")
             .style(Style::default().fg(FOCUS).add_modifier(Modifier::BOLD));
         let inner = block.inner(rect);
         f.render_widget(Clear, rect);
         f.render_widget(block, rect);
         let caret = if super::blink_on() { "│" } else { " " };
-        f.render_widget(
-            Paragraph::new(format!("{text}{caret}")).wrap(Wrap { trim: false }),
-            inner,
-        );
+        self.content_scroll.render(f, wrapped_paragraph(format!("{text}{caret}")), inner);
         let (dy, dx) = super::wrapped_end(text, inner.width as usize);
         Some((
             inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
@@ -795,7 +804,7 @@ fn list_help(filter: Filter) -> String {
 }
 
 fn detail_help(status: PostStatus) -> String {
-    match status {
+    let actions = match status {
         PostStatus::Posted => super::help_line(&[("C", "copiar"), ("Esc", "fechar detalhe")]),
         PostStatus::Publishing => super::help_line(&[
             ("C", "copiar"),
@@ -808,7 +817,8 @@ fn detail_help(status: PostStatus) -> String {
             ("E", "editar"),
             ("Esc", "fechar detalhe"),
         ]),
-    }
+    };
+    format!("↑/↓ · PgUp/PgDn: rolar  ·  {actions}")
 }
 
 #[cfg(test)]
@@ -820,6 +830,32 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn detail_and_editor_scroll_wrapped_post() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _db = TestDb::new("post_scroll");
+        db::insert_post(&format!("INÍCIO {} FINAL", "texto ".repeat(50))).unwrap();
+        let mut app = PostApp::new().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(40, 15)).unwrap();
+        let mut screen = |app: &mut PostApp| {
+            terminal.draw(|frame| { app.render(frame); }).unwrap();
+            terminal.backend().buffer().content.iter()
+                .map(|cell| cell.symbol()).collect::<String>()
+        };
+
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        screen(&mut app);
+        app.handle_event(key(KeyCode::End)).unwrap();
+        assert!(screen(&mut app).contains("FINAL"));
+        app.handle_event(key(KeyCode::Char('e'))).unwrap();
+        assert!(screen(&mut app).contains("FINAL"));
+        app.handle_event(key(KeyCode::Home)).unwrap();
+        assert!(!screen(&mut app).contains("FINAL"));
+        app.handle_event(key(KeyCode::Char('!'))).unwrap();
+        assert!(screen(&mut app).contains("FINAL!"));
     }
 
     #[test]
