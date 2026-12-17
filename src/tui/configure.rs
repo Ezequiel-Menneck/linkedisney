@@ -9,10 +9,10 @@ use ratatui::{
 
 use crate::{
     db,
-    models::{Config, Profile, Fact, FACT, PREF},
+    models::{Config, FACT, Fact, PREF, Profile},
 };
 
-use super::{Flow, FOCUS, THEME, TextScroll, wrapped_paragraph};
+use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 const TABS: [&str; 4] = ["Perfil", "IA", "LinkedIn", "Base"];
 
@@ -84,7 +84,10 @@ impl ConfigureApp {
         Ok(())
     }
 
-    fn event_loop(&mut self, term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> Result<()> {
         loop {
             let mut cursor_pos: Option<super::CursorPos> = None;
             term.draw(|f| {
@@ -131,11 +134,18 @@ impl ConfigureApp {
                     self.value_mut().pop();
                     self.field_scroll.follow_end();
                 }
-                KeyCode::Char(c) if !k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
                     self.value_mut().push(c);
                     self.field_scroll.follow_end();
                 }
-                KeyCode::Char('s') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                KeyCode::Char('s')
+                    if k.modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
                     self.save()?;
                     super::toast_set(&mut self.toast, "salvo!");
                 }
@@ -146,7 +156,10 @@ impl ConfigureApp {
         if self.tab == 3 {
             return self.handle_base(k);
         }
-        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End) {
+        if matches!(
+            k.code,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+        ) {
             self.field_scroll.handle(k.code);
             return Ok(Flow::Continue);
         }
@@ -156,7 +169,10 @@ impl ConfigureApp {
                 self.save()?;
                 return Ok(Flow::Back);
             }
-            KeyCode::Char('s') if k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+            KeyCode::Char('s')
+                if k.modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
                 self.save()?;
                 super::toast_set(&mut self.toast, "salvo!");
             }
@@ -184,7 +200,10 @@ impl ConfigureApp {
 
     /// Aba Base: navega lista de registros, adiciona/edita/exclui fatos e preferências.
     fn handle_base(&mut self, k: KeyEvent) -> Result<Flow> {
-        let reading = matches!(k.code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End);
+        let reading = matches!(
+            k.code,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+        );
         if (reading || self.fact_edit.is_some()) && self.base_scroll.handle(k.code) {
             self.reveal_fact = false;
             return Ok(Flow::Continue);
@@ -198,7 +217,11 @@ impl ConfigureApp {
                     return Ok(Flow::Continue);
                 }
             };
-            let target = if topics_mode { &mut fact.topics } else { &mut fact.content };
+            let target = if topics_mode {
+                &mut fact.topics
+            } else {
+                &mut fact.content
+            };
             match k.code {
                 KeyCode::Esc => {
                     if self.fact_new {
@@ -224,7 +247,11 @@ impl ConfigureApp {
                 KeyCode::Backspace => {
                     target.pop();
                 }
-                KeyCode::Char(c) if !k.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
                     target.push(c);
                 }
                 _ => {}
@@ -343,10 +370,13 @@ impl ConfigureApp {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
-        ]).split(area);
+        ])
+        .split(area);
 
         f.render_widget(
-            Tabs::new(TABS).select(self.tab).highlight_style(Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
+            Tabs::new(TABS)
+                .select(self.tab)
+                .highlight_style(Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
             chunks[0],
         );
 
@@ -373,7 +403,8 @@ impl ConfigureApp {
         };
 
         let visible = usize::from((chunks[1].height / 3).max(1)).min(names.len());
-        self.first_field = self.first_field
+        self.first_field = self
+            .first_field
             .clamp((self.field + 1).saturating_sub(visible), self.field)
             .min(names.len() - visible);
         for (row, i) in (self.first_field..self.first_field + visible).enumerate() {
@@ -386,21 +417,30 @@ impl ConfigureApp {
             };
             let selected = i == self.field && self.editing;
             let title = format!(" {name} ");
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .style(if i == self.field { Style::default().fg(FOCUS).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Reset) });
+            let block =
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .style(if i == self.field {
+                        Style::default().fg(FOCUS).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Reset)
+                    });
             let inner = block.inner(field_area);
             f.render_widget(block, field_area);
             if i == self.field {
-                self.field_scroll.render(f, wrapped_paragraph(val.as_str()), inner);
+                self.field_scroll
+                    .render(f, wrapped_paragraph(val.as_str()), inner);
             } else {
                 f.render_widget(wrapped_paragraph(val.as_str()), inner);
             }
             if selected {
                 let content_len = val.chars().count();
                 let (dy, dx) = super::wrapped_end(val, inner.width as usize);
-                cursor = Some((inner.x + (dx as u16).min(inner.width.saturating_sub(1)), inner.y + (dy as u16).min(2)));
+                cursor = Some((
+                    inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
+                    inner.y + (dy as u16).min(2),
+                ));
                 let _ = (content_len, cursor);
             }
         }
@@ -411,7 +451,11 @@ impl ConfigureApp {
             2 => "configure o LinkedIn no .env",
             _ => "",
         };
-        let status = if self.status.is_empty() { hint.to_string() } else { self.status.clone() };
+        let status = if self.status.is_empty() {
+            hint.to_string()
+        } else {
+            self.status.clone()
+        };
         let controls = if self.tab == 0 {
             super::help_line(&[
                 ("←/→", "tab"),
@@ -422,7 +466,12 @@ impl ConfigureApp {
                 ("Esc", "salvar e voltar"),
             ])
         } else {
-            super::help_line(&[("←/→", "tab"), ("↑/↓", "campo"), ("PgUp/PgDn", "texto"), ("Esc", "voltar")])
+            super::help_line(&[
+                ("←/→", "tab"),
+                ("↑/↓", "campo"),
+                ("PgUp/PgDn", "texto"),
+                ("Esc", "voltar"),
+            ])
         };
         f.render_widget(Paragraph::new(format!("{controls}   {status}")), chunks[2]);
         cursor
@@ -437,14 +486,18 @@ impl ConfigureApp {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
-        ]).split(area);
+        ])
+        .split(area);
 
         f.render_widget(
-            Tabs::new(TABS).select(self.tab).highlight_style(Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
+            Tabs::new(TABS)
+                .select(self.tab)
+                .highlight_style(Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
             chunks[0],
         );
 
-        let block = Block::default().borders(Borders::ALL)
+        let block = Block::default()
+            .borders(Borders::ALL)
             .title(match self.fact_edit {
                 Some((_, true)) => " temas do registro (Enter confirma, Esc cancela) ",
                 Some((_, false)) => " conteúdo do registro (Enter confirma, Esc cancela) ",
@@ -458,13 +511,27 @@ impl ConfigureApp {
         let mut selected_row = 0;
         if self.facts.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from("  nada aqui ainda — A adiciona um fato, P adiciona uma preferência"));
+            lines.push(Line::from(
+                "  nada aqui ainda — A adiciona um fato, P adiciona uma preferência",
+            ));
         }
         for (i, fact) in self.facts.iter().enumerate() {
-            let tag = if fact.is_preference() { "pref " } else { "fato " };
+            let tag = if fact.is_preference() {
+                "pref "
+            } else {
+                "fato "
+            };
             let caret = if super::blink_on() { "│" } else { " " };
-            let content_caret = if self.fact_edit == Some((i, false)) { caret } else { "" };
-            let topics_caret = if self.fact_edit == Some((i, true)) { caret } else { "" };
+            let content_caret = if self.fact_edit == Some((i, false)) {
+                caret
+            } else {
+                ""
+            };
+            let topics_caret = if self.fact_edit == Some((i, true)) {
+                caret
+            } else {
+                ""
+            };
             let content_style = if self.fact_edit.is_some_and(|(selected, _)| i == selected) {
                 Style::default().fg(FOCUS).add_modifier(Modifier::BOLD)
             } else if i == self.fact_sel {
@@ -475,8 +542,8 @@ impl ConfigureApp {
             let content = Text::from(format!(" {tag} {}{content_caret}", fact.content));
             let topics = (!fact.topics.is_empty() || !topics_caret.is_empty())
                 .then(|| Text::from(format!("      temas: {}{topics_caret}", fact.topics)));
-            for (topics_mode, text) in std::iter::once((false, content))
-                .chain(topics.map(|text| (true, text)))
+            for (topics_mode, text) in
+                std::iter::once((false, content)).chain(topics.map(|text| (true, text)))
             {
                 if self.reveal_fact && i <= self.fact_sel {
                     if i == self.fact_sel && !topics_mode {
@@ -499,18 +566,15 @@ impl ConfigureApp {
             Some(_) => " (Enter confirma · Esc cancela)",
             None => "",
         };
-        let status = format!(
-            "{}",
-            super::help_line(&[
-                ("↑/↓ · PgUp/PgDn", "navegar"),
-                ("A", "novo fato"),
-                ("P", "nova preferência"),
-                ("Enter", "editar conteúdo"),
-                ("T", "editar temas"),
-                ("D", "excluir"),
-                ("Esc", "salvar e voltar"),
-            ]) + extra,
-        );
+        let status = super::help_line(&[
+            ("↑/↓ · PgUp/PgDn", "navegar"),
+            ("A", "novo fato"),
+            ("P", "nova preferência"),
+            ("Enter", "editar conteúdo"),
+            ("T", "editar temas"),
+            ("D", "excluir"),
+            ("Esc", "salvar e voltar"),
+        ]) + extra;
         f.render_widget(Paragraph::new(status), chunks[2]);
         cursor
     }
@@ -533,9 +597,18 @@ mod tests {
         let mut app = ConfigureApp::new().unwrap();
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         let mut screen = |app: &mut ConfigureApp| {
-            terminal.draw(|frame| { app.render(frame); }).unwrap();
-            terminal.backend().buffer().content.iter()
-                .map(|cell| cell.symbol()).collect::<String>()
+            terminal
+                .draw(|frame| {
+                    app.render(frame);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
         };
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 

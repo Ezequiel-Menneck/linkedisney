@@ -70,7 +70,9 @@ fn run(cli: Cli) -> Result<()> {
 fn load_env(path: &Path, required: bool) -> Result<()> {
     match dotenvy::from_path(path) {
         Ok(()) => Ok(()),
-        Err(dotenvy::Error::Io(error)) if !required && error.kind() == std::io::ErrorKind::NotFound => {
+        Err(dotenvy::Error::Io(error))
+            if !required && error.kind() == std::io::ErrorKind::NotFound =>
+        {
             Ok(())
         }
         Err(_) => anyhow::bail!("falha ao carregar variáveis de {}", path.display()),
@@ -80,7 +82,10 @@ fn load_env(path: &Path, required: bool) -> Result<()> {
 fn do_login() -> Result<()> {
     let cfg = models::Config::from_env();
     let logged = tui::block_on(auth::login(&cfg))?;
-    eprintln!("conectado como {} · token expira em {}s", logged.name, logged.expires_in);
+    eprintln!(
+        "conectado como {} · token expira em {}s",
+        logged.name, logged.expires_in
+    );
     eprintln!("Defina no .env: LINKEDIN_AUTHOR_URN={}", logged.author_urn);
     println!("{}", logged.access_token);
     Ok(())

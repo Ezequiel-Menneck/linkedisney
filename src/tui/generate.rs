@@ -257,31 +257,31 @@ impl GenerateApp {
         std::thread::spawn(move || {
             let mut res = super::block_on(ai::chat(&cfg, &rules, &dossier, &history, None));
             // validação determinística: limite de caracteres regenerado em código
-            if let Ok(first) = &res {
-                if !ai::fits_limit(first) {
-                    crate::log::warn(&format!(
-                        "resposta excedeu {} chars ({}) — regenerando reduzida",
-                        ai::MAX_POST_CHARS,
-                        ai::count_chars(first)
-                    ));
-                    let shorten = ai::shorten_request(first);
-                    let retry =
-                        super::block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
-                    match retry {
-                        Ok(second) if ai::fits_limit(&second) => res = Ok(second),
-                        Ok(second) => {
-                            crate::log::warn(&format!(
-                                "regeneração ainda excedeu o limite ({} chars) — usando 1ª resposta",
-                                ai::count_chars(&second)
-                            ));
-                            res = Ok(first.clone());
-                        }
-                        Err(e) => {
-                            crate::log::error(&format!(
-                                "regeneração do limite falhou: {e:#} — usando 1ª resposta"
-                            ));
-                            res = Ok(first.clone());
-                        }
+            if let Ok(first) = &res
+                && !ai::fits_limit(first)
+            {
+                crate::log::warn(&format!(
+                    "resposta excedeu {} chars ({}) — regenerando reduzida",
+                    ai::MAX_POST_CHARS,
+                    ai::count_chars(first)
+                ));
+                let shorten = ai::shorten_request(first);
+                let retry =
+                    super::block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
+                match retry {
+                    Ok(second) if ai::fits_limit(&second) => res = Ok(second),
+                    Ok(second) => {
+                        crate::log::warn(&format!(
+                            "regeneração ainda excedeu o limite ({} chars) — usando 1ª resposta",
+                            ai::count_chars(&second)
+                        ));
+                        res = Ok(first.clone());
+                    }
+                    Err(e) => {
+                        crate::log::error(&format!(
+                            "regeneração do limite falhou: {e:#} — usando 1ª resposta"
+                        ));
+                        res = Ok(first.clone());
                     }
                 }
             }
@@ -401,7 +401,8 @@ impl GenerateApp {
                 ),
             );
         }
-        self.history_scroll.render(f, wrapped_paragraph(lines), inner);
+        self.history_scroll
+            .render(f, wrapped_paragraph(lines), inner);
 
         let bottom = Rect {
             y: chat.y + chat.height,
@@ -429,7 +430,9 @@ impl GenerateApp {
         let input_inner = input_block.inner(chunks[1]);
         f.render_widget(input_block, chunks[1]);
         self.input_scroll.render(
-            f, wrapped_paragraph(format!("{}{}", self.input, caret)), input_inner,
+            f,
+            wrapped_paragraph(format!("{}{}", self.input, caret)),
+            input_inner,
         );
         if !self.input.is_empty() {
             let w = input_inner.width as usize;
@@ -534,17 +537,29 @@ mod tests {
         app.busy = true;
         let mut terminal = Terminal::new(TestBackend::new(32, 15)).unwrap();
         let mut screen = |app: &mut GenerateApp| {
-            terminal.draw(|frame| { app.render(frame); }).unwrap();
-            terminal.backend().buffer().content.iter()
-                .map(|cell| cell.symbol()).collect::<String>()
+            terminal
+                .draw(|frame| {
+                    app.render(frame);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
         };
 
         assert!(screen(&mut app).contains("FINAL"));
-        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE)).unwrap();
+        app.handle_event(key(KeyCode::Home, KeyModifiers::NONE))
+            .unwrap();
         assert!(screen(&mut app).contains("INÍCIO"));
-        app.history.push(("assistant".into(), "RESPOSTA NOVA".into()));
+        app.history
+            .push(("assistant".into(), "RESPOSTA NOVA".into()));
         assert!(screen(&mut app).contains("INÍCIO"));
-        app.handle_event(key(KeyCode::End, KeyModifiers::NONE)).unwrap();
+        app.handle_event(key(KeyCode::End, KeyModifiers::NONE))
+            .unwrap();
         assert!(screen(&mut app).contains("RESPOSTA NOVA"));
     }
 
@@ -554,7 +569,9 @@ mod tests {
 
         let original_id = db::insert_post("texto publicado original").unwrap();
         db::schedule_post(original_id, chrono::Utc::now() + Duration::hours(2)).unwrap();
-        let attempt = db::reserve_for_publish(original_id).unwrap().expect("reserva");
+        let attempt = db::reserve_for_publish(original_id)
+            .unwrap()
+            .expect("reserva");
         db::confirm_published(original_id, &attempt.token, "urn:li:share:123").unwrap();
         let original = db::get_post(original_id).unwrap().unwrap();
 

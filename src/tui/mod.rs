@@ -8,14 +8,14 @@ use std::io;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
+    Terminal,
     backend::CrosstermBackend,
     layout::Rect,
     style::{Color, Modifier, Style},
     widgets::{Paragraph, Wrap},
-    Terminal,
 };
 use tokio::sync::mpsc;
 
@@ -79,12 +79,18 @@ pub fn title_style(selected: bool) -> Style {
     if selected {
         Style::default().fg(THEME).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Reset).add_modifier(Modifier::DIM)
+        Style::default()
+            .fg(Color::Reset)
+            .add_modifier(Modifier::DIM)
     }
 }
 
 pub fn help_line(pairs: &[(&str, &str)]) -> String {
-    pairs.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("  ·  ")
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 /// Copia texto pro clipboard da máquina do usuário (macOS/Linux/WSL). Best-effort.
@@ -103,7 +109,11 @@ pub fn copy_to_clipboard(text: &str) -> bool {
             Ok(c) => c,
             Err(_) => return false,
         };
-        child.stdin.as_mut().and_then(|o| o.write_all(text.as_bytes()).ok()).is_some()
+        child
+            .stdin
+            .as_mut()
+            .and_then(|o| o.write_all(text.as_bytes()).ok())
+            .is_some()
     }
 
     #[cfg(target_os = "linux")]
@@ -117,7 +127,11 @@ pub fn copy_to_clipboard(text: &str) -> bool {
             Ok(c) => c,
             Err(_) => return false,
         };
-        child.stdin.as_mut().and_then(|o| o.write_all(text.as_bytes()).ok()).is_some()
+        child
+            .stdin
+            .as_mut()
+            .and_then(|o| o.write_all(text.as_bytes()).ok())
+            .is_some()
     }
 
     #[cfg(target_os = "windows")]
@@ -126,7 +140,11 @@ pub fn copy_to_clipboard(text: &str) -> bool {
             Ok(c) => c,
             Err(_) => return false,
         };
-        child.stdin.as_mut().and_then(|o| o.write_all(text.as_bytes()).ok()).is_some()
+        child
+            .stdin
+            .as_mut()
+            .and_then(|o| o.write_all(text.as_bytes()).ok())
+            .is_some()
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -137,7 +155,12 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn which_free(bin: &str) -> bool {
-    std::process::Command::new("sh").arg("-c").arg(format!("command -v {bin} >/dev/null")).status().map(|s| s.success()).unwrap_or(false)
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {bin} >/dev/null"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 /// Aproximação de wrap char-a-char: (linha, coluna) de onde a Paragraph
@@ -196,8 +219,10 @@ impl TextScroll {
     }
 
     fn reveal(&mut self, row: usize, height: u16) {
-        self.row = self.row.min(self.last)
-            .clamp(row.saturating_sub(usize::from(height).saturating_sub(1)), row);
+        self.row = self.row.min(self.last).clamp(
+            row.saturating_sub(usize::from(height).saturating_sub(1)),
+            row,
+        );
     }
 
     fn render(&mut self, frame: &mut ratatui::Frame, paragraph: Paragraph<'_>, area: Rect) {
@@ -220,7 +245,10 @@ fn wrapped_paragraph<'a>(text: impl Into<ratatui::text::Text<'a>>) -> Paragraph<
 pub type ToastState = Option<(String, std::time::Instant)>;
 
 pub fn toast_set(t: &mut ToastState, msg: impl Into<String>) {
-    *t = Some((msg.into(), std::time::Instant::now() + std::time::Duration::from_secs(3)));
+    *t = Some((
+        msg.into(),
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+    ));
 }
 
 pub fn toast_active(t: &mut ToastState) -> bool {
@@ -252,9 +280,18 @@ pub fn toast_render(t: &ToastState, f: &mut ratatui::Frame) {
             rect,
         );
         f.render_widget(
-            ratatui::widgets::Paragraph::new(msg.clone())
-                .style(Style::default().bg(Color::Yellow).fg(Color::Black).add_modifier(Modifier::BOLD)),
-            Rect { x: rect.x + 2, y: rect.y + 1, width: rect.width.saturating_sub(4), height: 1 },
+            ratatui::widgets::Paragraph::new(msg.clone()).style(
+                Style::default()
+                    .bg(Color::Yellow)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect {
+                x: rect.x + 2,
+                y: rect.y + 1,
+                width: rect.width.saturating_sub(4),
+                height: 1,
+            },
         );
     }
 }
@@ -298,5 +335,5 @@ pub fn blink_on() -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    (ms / 450) % 2 == 0
+    (ms / 450).is_multiple_of(2)
 }

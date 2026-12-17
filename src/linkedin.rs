@@ -23,11 +23,17 @@ pub struct PublishError {
 
 impl PublishError {
     pub fn definitive(message: impl Into<String>) -> Self {
-        Self { kind: PublishErrorKind::Definitive, message: message.into() }
+        Self {
+            kind: PublishErrorKind::Definitive,
+            message: message.into(),
+        }
     }
 
     pub fn uncertain(message: impl Into<String>) -> Self {
-        Self { kind: PublishErrorKind::Uncertain, message: message.into() }
+        Self {
+            kind: PublishErrorKind::Uncertain,
+            message: message.into(),
+        }
     }
 
     pub fn is_definitive(&self) -> bool {
@@ -92,7 +98,9 @@ pub fn normalize_commentary(raw: &str) -> String {
 /// (Posts API). Sem escape, a API trunca silenciosamente o commentary no
 /// primeiro caractere reservado (ex: "(" de um parêntese).
 fn escape_little_text(s: &str) -> String {
-    const RESERVED: [char; 15] = ['\\', '|', '{', '}', '@', '[', ']', '(', ')', '<', '>', '#', '*', '_', '~'];
+    const RESERVED: [char; 15] = [
+        '\\', '|', '{', '}', '@', '[', ']', '(', ')', '<', '>', '#', '*', '_', '~',
+    ];
     let mut out = String::with_capacity(s.len() + 4);
     for c in s.chars() {
         if RESERVED.contains(&c) {
@@ -144,16 +152,17 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
     let resp = client
         .post(url)
         .timeout(std::time::Duration::from_secs(30))
-        .header("Authorization", format!("Bearer {}", cfg.linkedin_access_token))
+        .header(
+            "Authorization",
+            format!("Bearer {}", cfg.linkedin_access_token),
+        )
         .header("Content-Type", "application/json")
         .header("X-Restli-Protocol-Version", "2.0.0")
         .header("LinkedIn-Version", cfg.li_api_version.trim())
         .json(&body)
         .send()
         .await
-        .map_err(|e| {
-            PublishError::uncertain(format!("request to LinkedIn API failed: {e}"))
-        })?;
+        .map_err(|e| PublishError::uncertain(format!("request to LinkedIn API failed: {e}")))?;
 
     let status = resp.status();
     let resp_h = resp.headers().clone();
@@ -161,7 +170,10 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
 
     if !status.is_success() {
         crate::log::error(&format!("linkedin: {status}: {text}"));
-        return Err(classify_error(status, format!("LinkedIn API error ({status}): {text}")));
+        return Err(classify_error(
+            status,
+            format!("LinkedIn API error ({status}): {text}"),
+        ));
     }
     let post_id = resp_h
         .get("x-restli-id")
@@ -206,7 +218,10 @@ mod tests {
     #[test]
     fn preserva_paragrafos_e_colapsa_excesso() {
         let t = "parágrafo 1\n\n\n\nparágrafo 2\n\nparágrafo 3";
-        assert_eq!(normalize_commentary(t), "parágrafo 1\n\nparágrafo 2\n\nparágrafo 3");
+        assert_eq!(
+            normalize_commentary(t),
+            "parágrafo 1\n\nparágrafo 2\n\nparágrafo 3"
+        );
     }
 
     #[test]
@@ -226,8 +241,8 @@ mod tests {
     fn limite_vazio_e_estouro() {
         assert!(normalize_commentary("").is_empty());
         assert!(normalize_commentary("\n``` \n```\n").is_empty());
-        assert!(format!("{}", "a".repeat(MAX_COMMENTARY_CHARS + 1)).chars().count() > MAX_COMMENTARY_CHARS);
-        assert!(format!("{}", "a".repeat(MAX_COMMENTARY_CHARS)).chars().count() <= MAX_COMMENTARY_CHARS);
+        assert!("a".repeat(MAX_COMMENTARY_CHARS + 1).chars().count() > MAX_COMMENTARY_CHARS);
+        assert!("a".repeat(MAX_COMMENTARY_CHARS).chars().count() <= MAX_COMMENTARY_CHARS);
     }
 
     #[test]
@@ -241,10 +256,7 @@ mod tests {
         assert!(e.contains("\\n") || e.contains('\n')); // \n literal preservado pelo serde json
     }
 
-    #[test]
-    fn limite_da_api_maior_que_o_editorial() {
-        assert!(MAX_COMMENTARY_CHARS > 1800); // geração fica sob o teto de 1800
-    }
+    const _: () = assert!(MAX_COMMENTARY_CHARS > crate::ai::MAX_POST_CHARS);
 
     #[test]
     fn classifica_4xx_definitivo_mas_408_429_incerto() {

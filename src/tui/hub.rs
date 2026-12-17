@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
 
-use super::{title_style, Flow, Term, THEME};
+use super::{Flow, THEME, Term, title_style};
 
 pub struct HubApp {
     menu: [(&'static str, &'static str); 3],
@@ -19,9 +19,15 @@ impl HubApp {
     pub fn new() -> Self {
         Self {
             menu: [
-                ("Configure", "perfil LinkedIn + conexão de IA / dados do app"),
+                (
+                    "Configure",
+                    "perfil LinkedIn + conexão de IA / dados do app",
+                ),
                 ("Generate", "conversa iterativa com a IA para criar posts"),
-                ("Post", "posts prontos: postar agora, agendar, editar ou excluir"),
+                (
+                    "Post",
+                    "posts prontos: postar agora, agendar, editar ou excluir",
+                ),
             ],
             title: "linkedisney",
             sel: 0,
@@ -74,7 +80,8 @@ impl HubApp {
             Constraint::Length(3),
             Constraint::Min(3),
             Constraint::Length(1),
-        ]).split(area);
+        ])
+        .split(area);
         f.render_widget(
             Paragraph::new(Line::from(format!(
                 "  {0} — ghostwriter de LinkedIn com IA",
@@ -93,9 +100,11 @@ impl HubApp {
                 let selected = i == self.sel;
                 ListItem::new(vec![
                     Line::from(format!(" {name}")).style(title_style(selected)),
-                    Line::from(format!("   {desc}")).style(Style::default().fg(
-                        if selected { Color::White } else { Color::Reset },
-                    )),
+                    Line::from(format!("   {desc}")).style(Style::default().fg(if selected {
+                        Color::White
+                    } else {
+                        Color::Reset
+                    })),
                 ])
             })
             .collect();

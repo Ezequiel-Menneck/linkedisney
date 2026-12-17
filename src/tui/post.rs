@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::models::{Post, PostStatus};
 
-use super::{Flow, FOCUS, THEME, TextScroll, wrapped_paragraph};
+use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -67,7 +67,10 @@ impl PostApp {
         res
     }
 
-    fn event_loop(&mut self, term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    fn event_loop(
+        &mut self,
+        term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+    ) -> Result<()> {
         loop {
             super::toast_active(&mut self.toast);
             let mut cursor_pos: Option<super::CursorPos> = None;
@@ -204,11 +207,7 @@ impl PostApp {
                             self.legacy_recovery_schedule = Some(id);
                             self.scheduling = Some(String::new());
                         } else {
-                            match crate::db::recover_legacy_publish(
-                                id,
-                                PostStatus::Draft,
-                                None,
-                            ) {
+                            match crate::db::recover_legacy_publish(id, PostStatus::Draft, None) {
                                 Ok(previous) => super::toast_set(
                                     &mut self.toast,
                                     format!("#{id} recuperado como {previous}"),
@@ -265,7 +264,10 @@ impl PostApp {
                             self.content_scroll.follow_end();
                             self.detail = None;
                         } else {
-                            super::toast_set(&mut self.toast, "post publicado não pode ser editado");
+                            super::toast_set(
+                                &mut self.toast,
+                                "post publicado não pode ser editado",
+                            );
                         }
                     }
                 }
@@ -284,7 +286,10 @@ impl PostApp {
                 KeyCode::Char('c') => {
                     if let Some(d) = self.detail.clone() {
                         if super::copy_to_clipboard(&d.content) {
-                            super::toast_set(&mut self.toast, format!("post #{0} copiado ({1} chars)", d.id, d.content.len()));
+                            super::toast_set(
+                                &mut self.toast,
+                                format!("post #{0} copiado ({1} chars)", d.id, d.content.len()),
+                            );
                         } else {
                             super::toast_set(&mut self.toast, "sem clipboard disponível");
                         }
@@ -324,7 +329,11 @@ impl PostApp {
                 self.list.select(Some(i));
             }
             KeyCode::Enter => {
-                self.detail = self.list.selected().and_then(|i| self.posts.get(i)).cloned();
+                self.detail = self
+                    .list
+                    .selected()
+                    .and_then(|i| self.posts.get(i))
+                    .cloned();
                 self.content_scroll = TextScroll::default();
             }
             KeyCode::Char('p') => {
@@ -395,11 +404,17 @@ impl PostApp {
     }
 
     fn selected_id(&self) -> Option<i64> {
-        self.list.selected().and_then(|i| self.posts.get(i)).map(|p| p.id)
+        self.list
+            .selected()
+            .and_then(|i| self.posts.get(i))
+            .map(|p| p.id)
     }
 
     fn selected_post(&self) -> Option<Post> {
-        self.list.selected().and_then(|i| self.posts.get(i)).cloned()
+        self.list
+            .selected()
+            .and_then(|i| self.posts.get(i))
+            .cloned()
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -446,7 +461,10 @@ impl PostApp {
                 return Ok(());
             }
             Err(e) => {
-                super::toast_set(&mut self.toast, format!("falha ao reservar publicação: {e}"));
+                super::toast_set(
+                    &mut self.toast,
+                    format!("falha ao reservar publicação: {e}"),
+                );
                 self.reload()?;
                 return Ok(());
             }
@@ -481,7 +499,10 @@ impl PostApp {
                 return Ok(());
             }
             Err(e) => {
-                super::toast_set(&mut self.toast, format!("não foi possível validar a reserva: {e}"));
+                super::toast_set(
+                    &mut self.toast,
+                    format!("não foi possível validar a reserva: {e}"),
+                );
                 self.reload()?;
                 return Ok(());
             }
@@ -528,16 +549,21 @@ impl PostApp {
     }
 
     fn do_schedule(&mut self, input: &str) -> Result<()> {
-        let Some(id) = self.selected_id() else { return Ok(()); };
+        let Some(id) = self.selected_id() else {
+            return Ok(());
+        };
         let Some(dt) = parse_schedule_input(input) else {
             super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
             return Ok(());
         };
         match crate::db::schedule_post(id, dt) {
-            Ok(()) => super::toast_set(&mut self.toast, format!(
-                "post #{id} agendado para {}",
-                dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
-            )),
+            Ok(()) => super::toast_set(
+                &mut self.toast,
+                format!(
+                    "post #{id} agendado para {}",
+                    dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
+                ),
+            ),
             Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
         }
         self.reload()?;
@@ -567,7 +593,8 @@ impl PostApp {
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
-        ]).split(area);
+        ])
+        .split(area);
 
         f.render_widget(
             Tabs::new(FILTER_TABS)
@@ -586,18 +613,37 @@ impl PostApp {
             .iter()
             .map(|p| {
                 use ratatui::text::Span;
-                let first = p.content.lines().next().unwrap_or("").chars().take(56).collect::<String>();
+                let first = p
+                    .content
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(56)
+                    .collect::<String>();
                 let status_tag = match p.status {
-                    PostStatus::Scheduled => Span::styled(format!("{:<9}", "[agendada]"), Style::default().fg(super::POSITIVE)),
-                    PostStatus::Posted => Span::styled(format!("{:<9}", "[postado]"), Style::default().fg(super::ACCENT)),
-                    PostStatus::Publishing => Span::styled(format!("{:<9}", "[publicando]"), Style::default().fg(FOCUS)),
-                    PostStatus::Draft => Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS)),
+                    PostStatus::Scheduled => Span::styled(
+                        format!("{:<9}", "[agendada]"),
+                        Style::default().fg(super::POSITIVE),
+                    ),
+                    PostStatus::Posted => Span::styled(
+                        format!("{:<9}", "[postado]"),
+                        Style::default().fg(super::ACCENT),
+                    ),
+                    PostStatus::Publishing => {
+                        Span::styled(format!("{:<9}", "[publicando]"), Style::default().fg(FOCUS))
+                    }
+                    PostStatus::Draft => {
+                        Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS))
+                    }
                 };
-                let (meta, meta_style) = post_meta(p).unwrap_or_else(|| {
-                    (String::new(), Style::default().fg(Color::Reset))
-                });
+                let (meta, meta_style) = post_meta(p)
+                    .unwrap_or_else(|| (String::new(), Style::default().fg(Color::Reset)));
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{:<4}", format!("#{}", p.id)), Style::default().fg(THEME).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{:<4}", format!("#{}", p.id)),
+                        Style::default().fg(THEME).add_modifier(Modifier::BOLD),
+                    ),
                     status_tag,
                     Span::styled(format!(" {:<44}", first), Style::default().fg(Color::Reset)),
                     Span::styled(meta, meta_style),
@@ -606,7 +652,11 @@ impl PostApp {
             .collect();
         f.render_stateful_widget(
             List::new(items)
-                .block(Block::default().borders(Borders::ALL).title(format!(" {title} ")))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!(" {title} ")),
+                )
                 .highlight_style(Style::default().bg(THEME).fg(Color::Black)),
             chunks[1],
             &mut self.list,
@@ -637,7 +687,10 @@ impl PostApp {
             let prompt = "AAAA-MM-DD HH:MM";
             let input_line = format!("{input}{caret}");
             let rect = modal_rect(area, &[prompt, &input_line], 52);
-            let block = Block::default().borders(Borders::ALL).title(" agendar ").style(Style::default().fg(FOCUS));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(" agendar ")
+                .style(Style::default().fg(FOCUS));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
@@ -669,7 +722,9 @@ impl PostApp {
                 _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
             let rect = modal_rect(area, &[&msg], 64);
-            let block = Block::default().borders(Borders::ALL).style(Style::default().fg(FOCUS));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().fg(FOCUS));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
@@ -679,15 +734,23 @@ impl PostApp {
             let msg_1 = "Alterações não salvas — o que fazer?";
             let msg_2 = "S: salvar alterações   ·   N: descartar   ·   Esc: continuar editando";
             let rect = modal_rect(area, &[msg_1, msg_2], 64);
-            let block = Block::default().borders(Borders::ALL).style(Style::default().bg(FOCUS).fg(Color::Black));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(FOCUS).fg(Color::Black));
             let inner = block.inner(rect);
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
             f.render_widget(
                 Paragraph::new(vec![
-                    Line::from(msg_1).style(Style::default().bg(FOCUS).fg(Color::Black).add_modifier(Modifier::BOLD)),
+                    Line::from(msg_1).style(
+                        Style::default()
+                            .bg(FOCUS)
+                            .fg(Color::Black)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Line::from(msg_2).style(Style::default().bg(FOCUS).fg(Color::Black)),
-                ]).wrap(Wrap { trim: true }),
+                ])
+                .wrap(Wrap { trim: true }),
                 inner,
             );
             cursor = None;
@@ -697,7 +760,11 @@ impl PostApp {
 
     fn render_detail(&mut self, f: &mut ratatui::Frame, post: &Post) {
         let area = f.area();
-        let rect = super::centered(area, area.width.saturating_sub(10), area.height.saturating_sub(6));
+        let rect = super::centered(
+            area,
+            area.width.saturating_sub(10),
+            area.height.saturating_sub(6),
+        );
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(" post ##{} · {} ", post.id, post.status))
@@ -705,22 +772,36 @@ impl PostApp {
         let inner = block.inner(rect);
         f.render_widget(Clear, rect);
         f.render_widget(block, rect);
-        self.content_scroll.render(f, wrapped_paragraph(post.content.as_str()), inner);
+        self.content_scroll
+            .render(f, wrapped_paragraph(post.content.as_str()), inner);
     }
 
-    fn render_editor_raw(&mut self, f: &mut ratatui::Frame, id: i64, text: &str) -> Option<super::CursorPos> {
+    fn render_editor_raw(
+        &mut self,
+        f: &mut ratatui::Frame,
+        id: i64,
+        text: &str,
+    ) -> Option<super::CursorPos> {
         let area = f.area();
-        let rect = super::centered(area, area.width.saturating_sub(10), area.height.saturating_sub(6));
+        let rect = super::centered(
+            area,
+            area.width.saturating_sub(10),
+            area.height.saturating_sub(6),
+        );
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(format!(" editando post ##{id} · {}/2000 chars ", text.chars().count()))
+            .title(format!(
+                " editando post ##{id} · {}/2000 chars ",
+                text.chars().count()
+            ))
             .title_bottom(" ↑/↓ · PgUp/PgDn: rolar · Enter: nova linha · Esc: salvar/descartar ")
             .style(Style::default().fg(FOCUS).add_modifier(Modifier::BOLD));
         let inner = block.inner(rect);
         f.render_widget(Clear, rect);
         f.render_widget(block, rect);
         let caret = if super::blink_on() { "│" } else { " " };
-        self.content_scroll.render(f, wrapped_paragraph(format!("{text}{caret}")), inner);
+        self.content_scroll
+            .render(f, wrapped_paragraph(format!("{text}{caret}")), inner);
         let (dy, dx) = super::wrapped_end(text, inner.width as usize);
         Some((
             inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
@@ -761,10 +842,12 @@ fn post_meta(post: &Post) -> Option<(String, Style)> {
             .posted_at
             .as_ref()
             .map(|d| (format!(" ✓ {}", fmt(d)), Style::default().fg(super::ACCENT))),
-        PostStatus::Scheduled => post
-            .scheduled_at
-            .as_ref()
-            .map(|d| (format!(" → {}", fmt(d)), Style::default().fg(super::POSITIVE))),
+        PostStatus::Scheduled => post.scheduled_at.as_ref().map(|d| {
+            (
+                format!(" → {}", fmt(d)),
+                Style::default().fg(super::POSITIVE),
+            )
+        }),
         PostStatus::Publishing => post
             .publish_attempt_at
             .as_ref()
@@ -841,9 +924,18 @@ mod tests {
         let mut app = PostApp::new().unwrap();
         let mut terminal = Terminal::new(TestBackend::new(40, 15)).unwrap();
         let mut screen = |app: &mut PostApp| {
-            terminal.draw(|frame| { app.render(frame); }).unwrap();
-            terminal.backend().buffer().content.iter()
-                .map(|cell| cell.symbol()).collect::<String>()
+            terminal
+                .draw(|frame| {
+                    app.render(frame);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
         };
 
         app.handle_event(key(KeyCode::Enter)).unwrap();
@@ -911,7 +1003,10 @@ mod tests {
     fn posted_meta_prefers_posted_date_over_scheduled() {
         let post = posted_post(1);
         let (meta, _) = post_meta(&post).expect("deve mostrar data");
-        assert!(meta.starts_with(" ✓"), "esperava data real de publicação: {meta}");
+        assert!(
+            meta.starts_with(" ✓"),
+            "esperava data real de publicação: {meta}"
+        );
         assert!(!meta.contains('→'));
     }
 
@@ -1060,14 +1155,19 @@ mod tests {
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         // tentativa de resultado incerto: post fica reservado em `publishing`
         assert_eq!(
-            db::reserve_for_publish(id).unwrap().map(|attempt| attempt.previous),
+            db::reserve_for_publish(id)
+                .unwrap()
+                .map(|attempt| attempt.previous),
             Some(PostStatus::Scheduled)
         );
         // envelhece a tentativa para permitir a reconciliação manual
         let conn = db::connect().unwrap();
         conn.execute(
             "UPDATE posts SET publish_attempt_at = ?1 WHERE id = ?2",
-            rusqlite::params![(Utc::now() - chrono::Duration::minutes(10)).to_rfc3339(), id],
+            rusqlite::params![
+                (Utc::now() - chrono::Duration::minutes(10)).to_rfc3339(),
+                id
+            ],
         )
         .unwrap();
 

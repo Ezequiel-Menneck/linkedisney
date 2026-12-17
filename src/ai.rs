@@ -122,7 +122,10 @@ pub fn build_dossier(
                 b.push_str(&format!("- Cargo: {}\n", profile.role.trim()));
             }
             if !profile.bio.trim().is_empty() {
-                b.push_str(&format!("- Experiência e contexto: {}\n", profile.bio.trim()));
+                b.push_str(&format!(
+                    "- Experiência e contexto: {}\n",
+                    profile.bio.trim()
+                ));
             }
             if !profile.industry.trim().is_empty() {
                 b.push_str(&format!("- Indústria: {}\n", profile.industry.trim()));
@@ -137,10 +140,16 @@ pub fn build_dossier(
         voice.push_str(&format!("- Tom de voz: {}\n", profile.tone.trim()));
     }
     for p in prefs {
-        voice.push_str(&format!("- Preferência (feedback do usuário): {}\n", p.content.trim()));
+        voice.push_str(&format!(
+            "- Preferência (feedback do usuário): {}\n",
+            p.content.trim()
+        ));
     }
     if !profile.voice_prefs.trim().is_empty() {
-        voice.push_str(&format!("- Como o usuário prefere escrever: {}\n", profile.voice_prefs.trim()));
+        voice.push_str(&format!(
+            "- Como o usuário prefere escrever: {}\n",
+            profile.voice_prefs.trim()
+        ));
     }
     section("VOZ", voice, &mut s);
 
@@ -156,10 +165,16 @@ pub fn build_dossier(
 
     let mut strategy = String::new();
     if !profile.topics.trim().is_empty() {
-        strategy.push_str(&format!("- Temas prioritários: {}\n", profile.topics.trim()));
+        strategy.push_str(&format!(
+            "- Temas prioritários: {}\n",
+            profile.topics.trim()
+        ));
     }
     if !profile.goals.trim().is_empty() {
-        strategy.push_str(&format!("- Objetivos e posicionamento: {}\n", profile.goals.trim()));
+        strategy.push_str(&format!(
+            "- Objetivos e posicionamento: {}\n",
+            profile.goals.trim()
+        ));
     }
     section("ESTRATÉGIA", strategy, &mut s);
 
@@ -171,7 +186,11 @@ pub fn build_dossier(
                 if fact.is_preference() {
                     continue;
                 }
-                let topic = if fact.topics.trim().is_empty() { String::new() } else { format!(" [tema: {}]", fact.topics.trim()) };
+                let topic = if fact.topics.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" [tema: {}]", fact.topics.trim())
+                };
                 b.push_str(&format!("{}. {}{}\n", i + 1, fact.content.trim(), topic));
             }
             b
@@ -201,7 +220,13 @@ pub fn select_facts(request: &str, facts: &[Fact], max: usize) -> Vec<Fact> {
     let mut scored: Vec<(usize, i64, Fact)> = facts
         .iter()
         .filter(|f| !f.is_preference())
-        .map(|f| (score(&req, &tokens(&format!("{} {}", f.content, f.topics))), f.id, f.clone()))
+        .map(|f| {
+            (
+                score(&req, &tokens(&format!("{} {}", f.content, f.topics))),
+                f.id,
+                f.clone(),
+            )
+        })
         .filter(|(s, _, _)| *s > 0)
         .collect();
     scored.sort_by(|(a, ida, _), (b, idb, _)| b.cmp(a).then(ida.cmp(idb)));
@@ -224,10 +249,14 @@ pub fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String>
             (s > 0).then_some((s, posts.len() - i))
         })
         .collect();
-    scored.sort_unstable_by(|a, b| b.cmp(&a));
+    scored.sort_unstable_by(|a, b| b.cmp(a));
     let picked: Vec<&Post> = if scored.is_empty() {
         // nenhuma sobreposição: 1 post publicado mais recente como âncora
-        posts.iter().filter(|p| p.status == PostStatus::Posted).take(1).collect()
+        posts
+            .iter()
+            .filter(|p| p.status == PostStatus::Posted)
+            .take(1)
+            .collect()
     } else {
         scored
             .iter()
@@ -247,8 +276,8 @@ fn score(req: &HashSet<String>, doc: &HashSet<String>) -> usize {
 
 fn tokens(s: &str) -> HashSet<String> {
     const STOP: [&str; 18] = [
-        "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "um", "uma", "que", "para",
-        "por", "com", "sobre",
+        "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "um", "uma", "que",
+        "para", "por", "com", "sobre",
     ];
     s.split(|c: char| !c.is_alphanumeric())
         .map(|w| w.to_lowercase())
@@ -297,8 +326,14 @@ pub async fn chat(
     extra_request: Option<&str>,
 ) -> Result<String> {
     let mut messages = vec![
-        ChatMessage { role: "system".into(), content: rules.to_string() },
-        ChatMessage { role: "system".into(), content: dossier.to_string() },
+        ChatMessage {
+            role: "system".into(),
+            content: rules.to_string(),
+        },
+        ChatMessage {
+            role: "system".into(),
+            content: dossier.to_string(),
+        },
     ];
     // usa só as últimas ~16 mensagens pra não estourar o prompt
     let conv: Vec<(String, String)> = if history.len() > 16 {
@@ -308,14 +343,24 @@ pub async fn chat(
     };
     for (role, content) in &conv {
         messages.push(ChatMessage {
-            role: if role == "user" { "user".into() } else { "assistant".into() },
+            role: if role == "user" {
+                "user".into()
+            } else {
+                "assistant".into()
+            },
             content: content.clone(),
         });
     }
     if let Some(extra) = extra_request {
-        messages.push(ChatMessage { role: "user".into(), content: extra.to_string() });
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: extra.to_string(),
+        });
     }
-    let req = ChatRequest { model: cfg.ai_model.clone(), messages };
+    let req = ChatRequest {
+        model: cfg.ai_model.clone(),
+        messages,
+    };
 
     let client = reqwest::Client::new();
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim_end_matches('/'));
@@ -351,7 +396,7 @@ pub async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{PostStatus, FACT, PREF, Post};
+    use crate::models::{FACT, PREF, Post, PostStatus};
     use chrono::Utc;
 
     fn full_profile() -> Profile {
@@ -418,7 +463,12 @@ mod tests {
             content: "não gosto de perguntas no final".into(),
             topics: String::new(),
         }];
-        let d = build_dossier(&full_profile(), &facts, &prefs, &["post exemplo".to_string()]);
+        let d = build_dossier(
+            &full_profile(),
+            &facts,
+            &prefs,
+            &["post exemplo".to_string()],
+        );
         for needle in [
             "Cargo: Engenheira Sênior de Rust",
             "Indústria: fintech",
@@ -458,9 +508,24 @@ mod tests {
     #[test]
     fn select_facts_matches_by_topic_and_ignores_preferences() {
         let facts = vec![
-            Fact { id: 1, kind: FACT.into(), content: "história da migração python -> rust".into(), topics: "rust, performance".into() },
-            Fact { id: 2, kind: PREF.into(), content: "prefiro posts diretos".into(), topics: "rust".into() },
-            Fact { id: 3, kind: FACT.into(), content: "cli com 40k downloads".into(), topics: "devtools".into() },
+            Fact {
+                id: 1,
+                kind: FACT.into(),
+                content: "história da migração python -> rust".into(),
+                topics: "rust, performance".into(),
+            },
+            Fact {
+                id: 2,
+                kind: PREF.into(),
+                content: "prefiro posts diretos".into(),
+                topics: "rust".into(),
+            },
+            Fact {
+                id: 3,
+                kind: FACT.into(),
+                content: "cli com 40k downloads".into(),
+                topics: "devtools".into(),
+            },
         ];
         let sel = select_facts("quero falar de rust e performance", &facts, 5);
         assert_eq!(sel.len(), 1);
@@ -486,7 +551,12 @@ mod tests {
 
     #[test]
     fn select_facts_empty_request_returns_nothing() {
-        let facts = vec![Fact { id: 1, kind: FACT.into(), content: "algo".into(), topics: String::new() }];
+        let facts = vec![Fact {
+            id: 1,
+            kind: FACT.into(),
+            content: "algo".into(),
+            topics: String::new(),
+        }];
         assert!(select_facts("", &facts, 5).is_empty());
     }
 
@@ -504,7 +574,10 @@ mod tests {
 
     #[test]
     fn select_examples_falls_back_to_latest_posted_without_match() {
-        let posts = vec![post(9, "draft", "texto aleatório a"), post(8, "posted", "post publicado x")];
+        let posts = vec![
+            post(9, "draft", "texto aleatório a"),
+            post(8, "posted", "post publicado x"),
+        ];
         let sel = select_examples("solicitação sem relação alguma", &posts, 2);
         assert_eq!(sel.len(), 1);
         assert!(sel[0].contains("post publicado x"));

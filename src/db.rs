@@ -348,8 +348,7 @@ pub fn save_profile(p: &Profile) -> Result<()> {
     Ok(())
 }
 
-const POST_COLS: &str =
-    "id, content, status, scheduled_at, posted_at, linkedin_post_id, publish_attempt_at, created_at, updated_at";
+const POST_COLS: &str = "id, content, status, scheduled_at, posted_at, linkedin_post_id, publish_attempt_at, created_at, updated_at";
 
 fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     let dt = |i: usize| -> DateTime<Utc> {
@@ -373,10 +372,16 @@ fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
         id: r.get(0)?,
         content: r.get(1)?,
         status,
-        scheduled_at: r.get::<_, Option<String>>(3)?.and_then(|s| parse_ts(s).ok()),
-        posted_at: r.get::<_, Option<String>>(4)?.and_then(|s| parse_ts(s).ok()),
+        scheduled_at: r
+            .get::<_, Option<String>>(3)?
+            .and_then(|s| parse_ts(s).ok()),
+        posted_at: r
+            .get::<_, Option<String>>(4)?
+            .and_then(|s| parse_ts(s).ok()),
         linkedin_post_id: r.get(5)?,
-        publish_attempt_at: r.get::<_, Option<String>>(6)?.and_then(|s| parse_ts(s).ok()),
+        publish_attempt_at: r
+            .get::<_, Option<String>>(6)?
+            .and_then(|s| parse_ts(s).ok()),
         created_at: dt(7),
         updated_at: dt(8),
     })
@@ -428,7 +433,10 @@ pub fn update_post_content(id: i64, content: &str) -> Result<()> {
          WHERE id = ?3 AND status IN ('draft', 'scheduled')",
         params![content, Utc::now().to_rfc3339(), id],
     )?;
-    ensure!(changed > 0, "post #{id} não pode ser editado no status atual");
+    ensure!(
+        changed > 0,
+        "post #{id} não pode ser editado no status atual"
+    );
     Ok(())
 }
 
@@ -452,7 +460,10 @@ pub fn schedule_post(id: i64, at: DateTime<Utc>) -> Result<()> {
          WHERE id = ?3 AND status IN ('draft', 'scheduled')",
         params![at.to_rfc3339(), Utc::now().to_rfc3339(), id],
     )?;
-    ensure!(changed > 0, "post #{id} não pode ser agendado no status atual");
+    ensure!(
+        changed > 0,
+        "post #{id} não pode ser agendado no status atual"
+    );
     Ok(())
 }
 
@@ -545,11 +556,18 @@ pub fn publish_attempt_is_current(id: i64, token: &str) -> Result<bool> {
 /// altere o estado local.
 const PUBLISH_STALE_AFTER_SECS: i64 = 120;
 
+struct PublishingRecoveryMetadata {
+    previous: Option<PostStatus>,
+    attempt_at: Option<String>,
+    token: Option<String>,
+    scheduled_at: Option<String>,
+}
+
 /// Lê os metadados de recuperação sem inferir valores ausentes.
 fn publishing_recovery_metadata(
     tx: &rusqlite::Transaction<'_>,
     id: i64,
-) -> Result<(Option<PostStatus>, Option<String>, Option<String>, Option<String>)> {
+) -> Result<PublishingRecoveryMetadata> {
     let (previous, attempt_at, token, scheduled_at) = match tx.query_row(
         "SELECT publish_previous_status, publish_attempt_at, publish_attempt_token, scheduled_at
            FROM posts WHERE id = ?1 AND status = 'publishing'",
@@ -573,7 +591,12 @@ fn publishing_recovery_metadata(
         .as_deref()
         .and_then(PostStatus::parse)
         .filter(|s| s.is_open());
-    Ok((previous, attempt_at, token, scheduled_at))
+    Ok(PublishingRecoveryMetadata {
+        previous,
+        attempt_at,
+        token,
+        scheduled_at,
+    })
 }
 
 /// Desfaz a reserva após falha definitiva da API (nada foi publicado). Só
@@ -624,16 +647,21 @@ pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
 pub fn reconcile_publish(id: i64) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (previous, attempt_at, token, scheduled_at) = publishing_recovery_metadata(&tx, id)?;
+    let PublishingRecoveryMetadata {
+        previous,
+        attempt_at,
+        token,
+        scheduled_at,
+    } = publishing_recovery_metadata(&tx, id)?;
     let token = token.ok_or_else(|| {
         anyhow::anyhow!("post #{id} é legado; use a recuperação explícita após conferir o LinkedIn")
     })?;
     let previous = previous.ok_or_else(|| {
         anyhow::anyhow!("post #{id} não tem estado anterior válido para reconciliação normal")
     })?;
-    let attempt_at = attempt_at
-        .and_then(|at| parse_ts(at).ok())
-        .ok_or_else(|| anyhow::anyhow!("post #{id} não tem timestamp válido para reconciliação normal"))?;
+    let attempt_at = attempt_at.and_then(|at| parse_ts(at).ok()).ok_or_else(|| {
+        anyhow::anyhow!("post #{id} não tem timestamp válido para reconciliação normal")
+    })?;
     let elapsed = Utc::now().signed_duration_since(attempt_at);
     ensure!(
         elapsed.num_seconds() >= PUBLISH_STALE_AFTER_SECS,
@@ -653,11 +681,18 @@ pub fn recover_legacy_publish(
     fallback: PostStatus,
     new_scheduled_at: Option<DateTime<Utc>>,
 ) -> Result<PostStatus> {
-    ensure!(fallback.is_open(), "o estado de recuperação deve ser draft ou scheduled");
+    ensure!(
+        fallback.is_open(),
+        "o estado de recuperação deve ser draft ou scheduled"
+    );
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (saved_previous, attempt_at, token, saved_schedule) =
-        publishing_recovery_metadata(&tx, id)?;
+    let PublishingRecoveryMetadata {
+        previous: saved_previous,
+        attempt_at,
+        token,
+        scheduled_at: saved_schedule,
+    } = publishing_recovery_metadata(&tx, id)?;
     ensure!(
         token.is_none(),
         "post #{id} tem token de tentativa atual; recuperação legada não permitida"
@@ -670,12 +705,7 @@ pub fn recover_legacy_publish(
         );
     }
     let previous = saved_previous.unwrap_or(fallback);
-    let scheduled_at = validated_recovery_schedule(
-        id,
-        previous,
-        saved_schedule,
-        new_scheduled_at,
-    )?;
+    let scheduled_at = validated_recovery_schedule(id, previous, saved_schedule, new_scheduled_at)?;
     finish_publish_recovery(&tx, id, token, previous, scheduled_at)?;
     tx.commit()?;
     Ok(previous)
@@ -714,11 +744,17 @@ fn finish_publish_recovery(
                               publish_previous_status = NULL, publish_attempt_at = NULL,
                               publish_attempt_token = NULL, updated_at = ?3
              WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token = ?5",
-            params![previous.as_str(), scheduled_at, Utc::now().to_rfc3339(), id, token],
+            params![
+                previous.as_str(),
+                scheduled_at,
+                Utc::now().to_rfc3339(),
+                id,
+                token
+            ],
         )?
     } else {
         tx.execute(
-        "UPDATE posts SET status = ?1, publish_previous_status = NULL,
+            "UPDATE posts SET status = ?1, publish_previous_status = NULL,
                           scheduled_at = ?2, publish_attempt_at = NULL,
                           publish_attempt_token = NULL, updated_at = ?3
          WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token IS NULL",
@@ -821,10 +857,8 @@ pub mod test_support {
 
     impl TestDb {
         pub fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "linkedisney-test-{}-{name}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("linkedisney-test-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).expect("criar diretório de teste");
             let previous = replace_test_data_dir(Some(dir.clone()));
@@ -1077,7 +1111,10 @@ mod tests {
 
         let id = insert_post("concorrente").unwrap();
 
-        assert!(reserve_for_publish(id).unwrap().is_some(), "primeira reserva vence");
+        assert!(
+            reserve_for_publish(id).unwrap().is_some(),
+            "primeira reserva vence"
+        );
         assert!(
             reserve_for_publish(id).unwrap().is_none(),
             "segunda reserva não deve vencer"
@@ -1284,7 +1321,10 @@ mod tests {
         let id = insert_post("liberar").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         let attempt = reserve_for_publish(id).unwrap().expect("reserva");
-        assert_eq!(release_publish(id, &attempt.token).unwrap(), PostStatus::Scheduled);
+        assert_eq!(
+            release_publish(id, &attempt.token).unwrap(),
+            PostStatus::Scheduled
+        );
 
         let post = get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);

@@ -31,7 +31,6 @@ impl TestDir {
             .stdin(Stdio::null());
         command
     }
-
 }
 
 impl Drop for TestDir {
@@ -68,7 +67,6 @@ fn explicit_env_file_replaces_the_current_directory_default() {
     assert!(!explicit.status.success());
     assert!(stderr(&explicit).contains("defina LINKEDIN_CLIENT_ID e LINKEDIN_CLIENT_SECRET"));
 }
-
 
 #[test]
 fn cli_rejects_legacy_import_command() {

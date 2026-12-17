@@ -4,7 +4,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
 use crate::models::Config;
@@ -37,7 +37,10 @@ struct UserInfo {
 
 /// state aleatório razoável (nanos + pid hash). Para produção, use um CSPRNG.
 fn make_state() -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let pid = std::process::id();
     format!("{:016x}{:04x}", nanos, pid ^ (nanos as u32))
 }
@@ -65,12 +68,13 @@ fn url_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte as char);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(byte as char);
+            i += 3;
+            continue;
         }
         out.push(s[i..].chars().next().unwrap());
         i += 1;
@@ -100,7 +104,9 @@ pub async fn login(cfg: &Config) -> Result<LoggedIn> {
 
     let scope_encoded = SCOPES.replace(' ', "%20");
     // Padrão: URL-encoded (exigido pela doc). LINKEDIN_REDIRECT_URI_RAW=1 envia o valor cru.
-    let raw_mode = std::env::var("LINKEDIN_REDIRECT_URI_RAW").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false);
+    let raw_mode = std::env::var("LINKEDIN_REDIRECT_URI_RAW")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
     let redirect_param = if raw_mode {
         redirect_uri.clone()
     } else {
@@ -175,7 +181,9 @@ fn wait_callback_blocking(port: u16, state: &str) -> Result<String> {
         })?;
         drop(conn);
         let path = line.split(' ').nth(1).unwrap_or("").to_string();
-        let Some(q) = path.split_once('?').map(|(_, g)| g) else { continue };
+        let Some(q) = path.split_once('?').map(|(_, g)| g) else {
+            continue;
+        };
         let params = parse_query(q);
         if let Some((_, err)) = params.iter().find(|(k, _)| k == "error") {
             let desc = params
@@ -191,8 +199,14 @@ fn wait_callback_blocking(port: u16, state: &str) -> Result<String> {
                  Veja: developer.linkedin.com/apps -> seu app -> Products"
             ));
         }
-        let code = params.iter().find(|(k, _)| k == "code").map(|(_, v)| v.clone());
-        let got_state = params.iter().find(|(k, _)| k == "state").map(|(_, v)| v.clone());
+        let code = params
+            .iter()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.clone());
+        let got_state = params
+            .iter()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.clone());
         if let Some(code) = code {
             if got_state.as_deref() == Some(state) {
                 return Ok(code);
