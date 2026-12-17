@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::models::{FACT, Fact, PREF, Post, PostStatus, Profile};
 
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+const SCHEMA_VERSION: i64 = 1;
 
 fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
     match workspace {
@@ -143,13 +144,36 @@ pub fn connect() -> Result<Connection> {
     .with_context(|| format!("falha ao abrir {}", path.display()))?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    migrate(&tx)?;
-    tx.commit()?;
+    migrate(&mut conn).with_context(|| format!("falha ao migrar {}", path.display()))?;
     Ok(conn)
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
+fn schema_version(conn: &Connection) -> Result<i64> {
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "versão do banco {version} é mais recente que a suportada ({SCHEMA_VERSION})"
+    );
+    ensure!(version >= 0, "versão do banco inválida: {version}");
+    Ok(version)
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    if schema_version(conn)? == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Outra instância pode ter migrado o banco enquanto aguardávamos o bloqueio.
+    if schema_version(&tx)? == 0 {
+        migrate_unversioned(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_unversioned(conn: &rusqlite::Transaction<'_>) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS profile (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -214,10 +238,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     };
     if cols.iter().any(|c| c == "headline") {
         create_profile_new(conn)?;
+        let expected: usize =
+            conn.query_row("SELECT COUNT(*) FROM profile", [], |row| row.get(0))?;
+        let copied = conn.execute(
+            "INSERT INTO profile_new (id, name, role, bio, industry, audience, topics, tone, language)
+             SELECT id, name, headline, about, industry, audience, style_rules, tone, 'português' FROM profile",
+            [],
+        )?;
+        ensure!(copied == expected, "cópia incompleta do perfil legado");
         conn.execute_batch(
-            "INSERT OR REPLACE INTO profile_new (id, name, role, bio, industry, audience, topics, tone, language)
-             SELECT id, name, headline, about, industry, audience, style_rules, tone, 'português' FROM profile WHERE id = 1;
-             DROP TABLE profile;
+            "DROP TABLE profile;
              ALTER TABLE profile_new RENAME TO profile;",
         )?;
     }
@@ -261,7 +291,7 @@ fn migrate(conn: &Connection) -> Result<()> {
 
 fn create_profile_new(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS profile_new (
+        "CREATE TABLE profile_new (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             name TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL DEFAULT '',
@@ -277,7 +307,11 @@ fn create_profile_new(conn: &Connection) -> Result<()> {
 }
 
 pub fn load_profile() -> Result<Profile> {
-    Ok(connect()?
+    Ok(read_profile(&connect()?)?.unwrap_or_default())
+}
+
+fn read_profile(conn: &Connection) -> Result<Option<Profile>> {
+    conn
         .query_row(
             "SELECT name, role, bio, industry, audience, topics, tone, language, voice_prefs, goals FROM profile WHERE id = 1",
             [],
@@ -296,18 +330,21 @@ pub fn load_profile() -> Result<Profile> {
                 })
             },
         )
-        .optional()?
-        .unwrap_or_default())
+        .optional()
+        .context("falha ao ler o perfil")
 }
 
 pub fn save_profile(p: &Profile) -> Result<()> {
-    let conn = connect()?;
-    conn.execute(
+    let mut conn = connect()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    read_profile(&tx)?;
+    tx.execute(
         "INSERT INTO profile (id, name, role, bio, industry, audience, topics, tone, language, voice_prefs, goals)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET name=?1, role=?2, bio=?3, industry=?4, audience=?5, topics=?6, tone=?7, language=?8, voice_prefs=?9, goals=?10",
         params![p.name, p.role, p.bio, p.industry, p.audience, p.topics, p.tone, p.language, p.voice_prefs, p.goals],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -807,6 +844,95 @@ pub mod test_support {
 mod tests {
     use super::test_support::TestDb;
     use super::*;
+
+    fn legacy_db() -> Connection {
+        let conn = Connection::open(db_path().unwrap()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE profile (
+                id INTEGER PRIMARY KEY, name TEXT, headline TEXT, about TEXT,
+                industry TEXT, audience TEXT, style_rules TEXT, tone TEXT, cta_preference TEXT
+            );
+            INSERT INTO profile VALUES
+                (1, 'Ana', 'Engenheira', 'Bio', 'Tecnologia', 'Pares', 'Rust', 'Direto', '');
+            CREATE TABLE posts (
+                id INTEGER PRIMARY KEY, content TEXT NOT NULL, status TEXT NOT NULL,
+                scheduled_at TEXT, posted_at TEXT, linkedin_post_id TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO posts (id, content, status, created_at, updated_at)
+                VALUES (42, 'Rascunho', 'draft', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_migration_preserves_data_across_reopens() {
+        let _db = TestDb::new("legacy_migration");
+        drop(legacy_db());
+
+        for _ in 0..2 {
+            let conn = connect().unwrap();
+            assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
+            let profile = load_profile().unwrap();
+            assert_eq!(profile.name, "Ana");
+            assert_eq!(profile.role, "Engenheira");
+            assert_eq!(profile.bio, "Bio");
+            assert_eq!(profile.industry, "Tecnologia");
+            assert_eq!(profile.audience, "Pares");
+            assert_eq!(profile.topics, "Rust");
+            assert_eq!(profile.tone, "Direto");
+            assert_eq!(profile.language, "português");
+            assert_eq!(get_post(42).unwrap().unwrap().content, "Rascunho");
+        }
+    }
+
+    #[test]
+    fn legacy_migration_rolls_back_when_a_later_step_fails() {
+        let _db = TestDb::new("legacy_rollback");
+        let legacy = legacy_db();
+        // O índice impede a criação de facts, feita após a troca de profile.
+        legacy
+            .execute("CREATE INDEX facts ON posts(content)", [])
+            .unwrap();
+        let error = connect().unwrap_err();
+        assert!(format!("{error:#}").contains("facts"));
+        assert_eq!(schema_version(&legacy).unwrap(), 0);
+        let headline: String = legacy
+            .query_row("SELECT headline FROM profile WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(headline, "Engenheira");
+        assert!(legacy.prepare("SELECT * FROM profile_new").is_err());
+        assert!(
+            legacy
+                .prepare("SELECT publish_attempt_token FROM posts")
+                .is_err()
+        );
+
+        legacy.execute("DROP INDEX facts", []).unwrap();
+        assert_eq!(load_profile().unwrap().role, "Engenheira");
+        assert_eq!(schema_version(&legacy).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn invalid_profile_is_preserved_when_save_fails() {
+        let _db = TestDb::new("invalid_profile");
+        assert!(load_profile().unwrap().name.is_empty());
+
+        let conn = connect().unwrap();
+        conn.execute("INSERT INTO profile (id, name) VALUES (1, X'FF')", [])
+            .unwrap();
+        assert!(load_profile().is_err());
+        assert!(save_profile(&Profile::default()).is_err());
+        let name: Vec<u8> = conn
+            .query_row("SELECT name FROM profile WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(name, [0xff]);
+    }
 
     #[test]
     fn default_storage_uses_platform_user_directory() {
