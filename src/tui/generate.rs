@@ -14,6 +14,13 @@ use crate::{
 
 use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
+const GREETING: &str = "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema? Sobre o que você quer falar na sua área? Pode jogar um rascunho a gente vai refinando até ficar no ponto.";
+
+enum LeaveDraft {
+    Exit,
+    Open(Box<Post>),
+}
+
 pub struct GenerateApp {
     cfg: crate::models::Config,
     profile: crate::models::Profile,
@@ -26,7 +33,7 @@ pub struct GenerateApp {
     busy: bool,
     picker: Option<(Vec<Post>, ListState)>,
     pub(super) toast: super::ToastState,
-    exit_confirm: bool,
+    leave_draft: Option<LeaveDraft>,
     saved_len: usize,
     pending_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<String>>>,
     spinner_tick: usize,
@@ -40,12 +47,7 @@ impl GenerateApp {
         Ok(Self {
             cfg: crate::models::Config::from_env(),
             profile: db::load_profile()?,
-            history: vec![(
-                "assistant".into(),
-                "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema? Sobre o que você quer\
-                 falar na sua área? Pode jogar um rascunho a gente vai refinando até ficar no ponto."
-                    .into(),
-            )],
+            history: Vec::new(),
             history_scroll,
             input_scroll: TextScroll::default(),
             input: String::new(),
@@ -54,8 +56,8 @@ impl GenerateApp {
             busy: false,
             picker: None,
             toast: None,
-            exit_confirm: false,
-            saved_len: 1,
+            leave_draft: None,
+            saved_len: 0,
             pending_rx: None,
             spinner_tick: 0,
             blink: true,
@@ -118,71 +120,61 @@ impl GenerateApp {
                     }
                 }
                 KeyCode::Enter => {
-                    let post = sel_state.selected().and_then(|i| posts.get(i)).cloned();
-                    if let Some(p) = post {
-                        self.history.push(("assistant".into(), p.content.clone()));
-                        self.history_scroll.follow_end();
-                        if p.status == PostStatus::Posted {
-                            // Reutilizar um publicado nunca sobrescreve o original:
-                            // salvar cria um novo rascunho com o texto ajustado.
-                            self.draft_id = None;
-                            super::toast_set(
-                                &mut self.toast,
-                                format!(
-                                    "post publicado #{0} carregado — salvar cria um novo rascunho",
-                                    p.id
-                                ),
-                            );
+                    let post = sel_state.selected().map(|i| posts.swap_remove(i));
+                    self.picker = None;
+                    if let Some(post) = post
+                        && self.draft_id != Some(post.id)
+                    {
+                        if self.has_unsaved_changes() {
+                            self.leave_draft = Some(LeaveDraft::Open(Box::new(post)));
                         } else {
-                            self.draft_id = Some(p.id);
-                            super::toast_set(
-                                &mut self.toast,
-                                format!("rascunho #{0} carregado — peça ajustes à IA", p.id),
-                            );
+                            self.open_post(post);
                         }
                     }
-                    self.picker = None;
                 }
                 _ => {}
             }
             return Ok(Flow::Continue);
         }
-        if !self.exit_confirm
+        if self.leave_draft.is_none()
             && k.modifiers.contains(KeyModifiers::SHIFT)
             && self.input_scroll.handle(k.code)
         {
             return Ok(Flow::Continue);
         }
-        if !self.exit_confirm && self.history_scroll.handle(k.code) {
+        if self.leave_draft.is_none() && self.history_scroll.handle(k.code) {
             return Ok(Flow::Continue);
         }
         if self.busy {
             super::toast_set(&mut self.toast, "IA pensando... aguarde terminar");
             return Ok(Flow::Continue);
         }
-        if self.exit_confirm {
+        if self.leave_draft.is_some() {
             match k.code {
-                KeyCode::Char('s') => {
-                    self.save_draft()?;
-                    self.exit_confirm = false;
-                    return Ok(Flow::Back);
+                KeyCode::Char('s' | 'n') => {
+                    if k.code == KeyCode::Char('s')
+                        && let Err(error) = self.save_draft()
+                    {
+                        super::toast_set(&mut self.toast, format!("falha ao salvar: {error:#}"));
+                        return Ok(Flow::Continue);
+                    }
+                    match self.leave_draft.take() {
+                        Some(LeaveDraft::Exit) => return Ok(Flow::Back),
+                        Some(LeaveDraft::Open(post)) => self.open_post(*post),
+                        None => {}
+                    }
                 }
-                KeyCode::Char('n') => {
-                    self.exit_confirm = false;
-                    return Ok(Flow::Back);
-                }
-                KeyCode::Esc => self.exit_confirm = false,
+                KeyCode::Esc => self.leave_draft = None,
                 _ => {}
             }
             return Ok(Flow::Continue);
         }
         match k.code {
             KeyCode::Esc => {
-                // já salvei tudo? sai direto; senão pergunta
-                if self.history.len() == self.saved_len {
+                if !self.has_unsaved_changes() {
                     return Ok(Flow::Back);
                 }
-                self.exit_confirm = true;
+                self.leave_draft = Some(LeaveDraft::Exit);
             }
             KeyCode::Enter => self.send()?,
             KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -212,9 +204,32 @@ impl GenerateApp {
         Ok(Flow::Continue)
     }
 
+    fn has_unsaved_changes(&self) -> bool {
+        self.history.len() != self.saved_len || !self.input.is_empty()
+    }
+
+    fn open_post(&mut self, post: Post) {
+        self.history = vec![("assistant".into(), post.content)];
+        self.saved_len = self.history.len();
+        self.input.clear();
+        self.status.clear();
+        self.history_scroll.follow_end();
+        self.input_scroll.follow_end();
+        let message = if post.status == PostStatus::Posted {
+            self.draft_id = None;
+            format!(
+                "post publicado #{} carregado · salvar cria um rascunho",
+                post.id
+            )
+        } else {
+            self.draft_id = Some(post.id);
+            format!("rascunho #{} carregado", post.id)
+        };
+        super::toast_set(&mut self.toast, message);
+    }
+
     fn send(&mut self) -> Result<()> {
-        self.input = self.input.trim().to_string();
-        if self.input.is_empty() {
+        if self.input.trim().is_empty() {
             return Ok(());
         }
         if self.busy {
@@ -296,32 +311,31 @@ impl GenerateApp {
 
     /// Coleta a resposta da IA (thread de fundo) — chamado a cada tick do loop.
     pub(super) fn poll_ai_response(&mut self) {
-        if !self.busy {
-            return;
-        }
+        use std::sync::mpsc::TryRecvError;
+
         let Some(rx) = &self.pending_rx else {
-            self.busy = false;
             return;
         };
-        match rx.try_recv() {
-            Ok(Ok(reply)) => {
-                crate::log::debug("poll: resposta recebida, atualizando tela");
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("conexão com a tarefa da IA encerrada"))
+            }
+        };
+        self.pending_rx = None;
+        self.busy = false;
+        match result {
+            Ok(reply) => {
                 self.history.push(("assistant".into(), reply));
-                self.busy = false;
-                self.pending_rx = None;
+                self.status.clear();
             }
-            Ok(Err(e)) => {
-                crate::log::debug("poll: erro da IA recebido");
-                self.history.pop(); // remove a msg do usuário que falhou
-                self.busy = false;
-                self.pending_rx = None;
-                self.status = format!("erro: {e} — veja .linkedisney/linkedisney.log");
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                crate::log::warn("poll: canal da IA desconectado sem resposta");
-                self.busy = false;
-                self.pending_rx = None;
+            Err(error) => {
+                if let Some((_, request)) = self.history.pop() {
+                    self.input = request;
+                    self.input_scroll.follow_end();
+                }
+                self.status = format!("erro: {error} · revise a mensagem e tente novamente");
             }
         }
     }
@@ -374,7 +388,11 @@ impl GenerateApp {
         let inner = block.inner(chat);
         f.render_widget(block, chat);
 
-        let mut lines: Vec<Line> = vec![];
+        let mut lines: Vec<Line> = if self.history.is_empty() {
+            Text::from(GREETING).lines
+        } else {
+            Vec::new()
+        };
         for (role, msg) in &self.history {
             let color = if role == "user" {
                 THEME
@@ -481,10 +499,14 @@ impl GenerateApp {
                 sel_state,
             );
         }
-        if self.exit_confirm {
-            let msg_1 = "Sair sem salvar o rascunho atual?";
-            let msg_2 = "S: salvar rascunho   ·   N: sair sem salvar   ·   Esc: continuar aqui";
-            let rect = super::centered(area, msg_2.chars().count() as u16 + 2, 4);
+        if let Some(action) = &self.leave_draft {
+            let msg_1 = match action {
+                LeaveDraft::Exit => "Sair da conversa atual?",
+                LeaveDraft::Open(_) => "Abrir outro rascunho?",
+            };
+            let msg_2 = "S: salvar post · N: descartar · Esc: cancelar";
+            let msg_3 = "Pedidos ainda no campo serão descartados.";
+            let rect = super::centered(area, (msg_2.chars().count() as u16 + 2).min(area.width), 6);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .style(Style::default().bg(FOCUS).fg(Color::Black));
@@ -499,13 +521,15 @@ impl GenerateApp {
                             .fg(Color::Black)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Line::from(msg_2).style(Style::default().bg(FOCUS).fg(Color::Black)),
-                ]),
+                    Line::from(msg_2),
+                    Line::from(msg_3),
+                ])
+                .wrap(ratatui::widgets::Wrap { trim: true }),
                 inner,
             );
             cursor = None;
         }
-        if self.picker.is_some() || self.busy || self.exit_confirm {
+        if self.picker.is_some() || self.busy || self.leave_draft.is_some() {
             cursor = None;
         }
         cursor
@@ -522,6 +546,169 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    fn fake_ai(
+        app: &mut GenerateApp,
+        responses: &[&'static str],
+    ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        app.cfg.ai_base_url = format!("http://{}", listener.local_addr().unwrap());
+        app.cfg.ai_api_key = "chave-ficticia".into();
+        let responses = responses.to_vec();
+        std::thread::spawn(move || {
+            responses.into_iter().map(|response| {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /chat/completions "));
+                let mut size = None;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.trim().split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        size = Some(value.trim().parse().unwrap());
+                    }
+                }
+                let mut body = vec![0; size.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let (status, payload) = if response.is_empty() {
+                    ("503 Service Unavailable", "{}".into())
+                } else {
+                    ("200 OK", serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": response}}]
+                    }).to_string())
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+                serde_json::from_slice(&body).unwrap()
+            }).collect()
+        })
+    }
+
+    fn wait_reply(app: &mut GenerateApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.busy {
+            app.poll_ai_response();
+            assert!(
+                std::time::Instant::now() < end,
+                "a IA simulada não respondeu"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn failed_request_can_be_edited_and_retried_without_a_duplicate_turn() {
+        let _db = TestDb::new("generate_retry");
+        let mut app = GenerateApp::new().unwrap();
+        let server = fake_ai(&mut app, &["", "resposta final"]);
+        app.input = "  texto inicial  ".into();
+        app.send().unwrap();
+        wait_reply(&mut app);
+        assert_eq!(app.input, "  texto inicial  ");
+        assert!(app.history.is_empty());
+        assert!(!app.status.is_empty());
+
+        app.input = "pedido revisado".into();
+        app.send().unwrap();
+        wait_reply(&mut app);
+        assert!(app.status.is_empty());
+        assert_eq!(app.history.len(), 2);
+        let requests = server.join().unwrap();
+        let turns = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[2]["content"], "pedido revisado");
+    }
+
+    #[test]
+    fn disconnected_worker_restores_editable_input() {
+        let _db = TestDb::new("generate_disconnected");
+        let mut app = GenerateApp::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_rx = Some(rx);
+        app.busy = true;
+        app.history.push(("user".into(), "pedido".into()));
+        drop(tx);
+
+        app.poll_ai_response();
+        assert_eq!(app.input, "pedido");
+        assert!(!app.busy);
+        assert!(app.history.is_empty());
+        assert!(!app.status.is_empty());
+    }
+
+    #[test]
+    fn switching_drafts_can_save_the_old_draft_and_starts_a_separate_chat() {
+        let _db = TestDb::new("generate_switch");
+        let a = db::insert_post("texto A").unwrap();
+        let b = db::insert_post("texto B").unwrap();
+        let mut app = GenerateApp::new().unwrap();
+        app.open_post(db::get_post(a).unwrap().unwrap());
+        app.history
+            .push(("user".into(), "instrução privada de A".into()));
+        app.history
+            .push(("assistant".into(), "texto A revisado".into()));
+        app.input = "pedido ainda no campo de A".into();
+
+        let pick_b = |app: &mut GenerateApp| {
+            app.picker = Some((
+                vec![db::get_post(b).unwrap().unwrap()],
+                ListState::default().with_selected(Some(0)),
+            ));
+            app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap();
+        };
+        pick_b(&mut app);
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.draft_id, Some(a));
+        assert_eq!(app.input, "pedido ainda no campo de A");
+
+        pick_b(&mut app);
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(
+            db::get_post(a).unwrap().unwrap().content,
+            "texto A revisado"
+        );
+        assert_eq!(app.draft_id, Some(b));
+        assert!(app.input.is_empty());
+        assert!(!app.has_unsaved_changes());
+
+        let server = fake_ai(&mut app, &["B revisado"]);
+        app.input = "reformular encerramento".into();
+        app.send().unwrap();
+        wait_reply(&mut app);
+        let requests = server.join().unwrap();
+        let turns = requests[0]["messages"].as_array().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[2]["content"], "texto B");
+        assert_eq!(turns[3]["content"], "reformular encerramento");
+
+        app.picker = Some((
+            vec![db::get_post(a).unwrap().unwrap()],
+            ListState::default().with_selected(Some(0)),
+        ));
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        app.handle_event(key(KeyCode::Char('n'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.draft_id, Some(a));
+        assert_eq!(
+            app.history,
+            [("assistant".into(), "texto A revisado".into())]
+        );
+        assert_eq!(db::get_post(b).unwrap().unwrap().content, "texto B");
     }
 
     #[test]
