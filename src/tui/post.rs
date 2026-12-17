@@ -438,7 +438,7 @@ impl PostApp {
     fn post_now(&mut self, id: i64) -> Result<()> {
         let cfg = self.cfg.clone();
         self.publish(id, move |content| {
-            super::block_on(crate::linkedin::create_text_post(&cfg, content))
+            crate::publishing::send_to_linkedin(&cfg, content)
         })
     }
 

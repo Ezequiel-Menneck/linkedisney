@@ -14,7 +14,6 @@ pub struct Config {
     pub li_api_version: String,
 }
 
-pub const OAUTH_REDIRECT_PORT: u16 = 6555;
 pub const OAUTH_REDIRECT_URI: &str = "http://localhost:6555/callback";
 
 /// Versão mensal da API REST do LinkedIn (YYYYMM). Cada versão vive ~12 meses;

@@ -1,7 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 
-use crate::{db, linkedin::PublishError};
+use crate::{db, linkedin::PublishError, models::Config};
+
+pub fn send_to_linkedin(cfg: &Config, content: &str) -> Result<String, PublishError> {
+    let expires_at = db::linkedin_token_expiry(&cfg.linkedin_access_token).map_err(|error| {
+        PublishError::definitive(format!("falha ao consultar a validade do token: {error:#}"))
+    })?;
+    if expires_at.is_some_and(|expires_at| expires_at <= Utc::now().timestamp()) {
+        return Err(PublishError::definitive(
+            "token do LinkedIn vencido; execute login --print-token e atualize LINKEDIN_ACCESS_TOKEN",
+        ));
+    }
+    crate::tui::block_on(crate::linkedin::create_text_post(cfg, content))
+}
 
 pub fn publish(
     id: i64,
@@ -119,6 +131,30 @@ mod tests {
             ..Config::default()
         };
         move |content| crate::tui::block_on(create_text_post_at(&cfg, content, url, timeout))
+    }
+
+    #[test]
+    fn blocks_expired_token_and_leaves_the_post_available() {
+        let _db = TestDb::new("expired_linkedin_token");
+        let id = db::insert_post("conteúdo").unwrap();
+        let token = "token-vencido";
+        let expires_at = Utc::now() - TimeDelta::seconds(1);
+        db::save_linkedin_token_expiry(token, expires_at).unwrap();
+        assert_eq!(
+            db::linkedin_token_expiry(token).unwrap(),
+            Some(expires_at.timestamp())
+        );
+        assert_eq!(db::linkedin_token_expiry("outro-token").unwrap(), None);
+
+        let cfg = Config {
+            linkedin_access_token: token.into(),
+            linkedin_author_urn: "urn:li:person:fixture".into(),
+            ..Config::default()
+        };
+        // Conteúdo vazio impede qualquer requisição mesmo se a validação do token regredir.
+        let error = publish(id, None, |_| send_to_linkedin(&cfg, "")).unwrap_err();
+        assert!(format!("{error:#}").contains("token do LinkedIn vencido"));
+        assert_eq!(db::get_post(id).unwrap().unwrap().status, PostStatus::Draft);
     }
 
     #[test]
