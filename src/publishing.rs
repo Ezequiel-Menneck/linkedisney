@@ -4,6 +4,18 @@ use chrono::{DateTime, Utc};
 use crate::{db, linkedin::PublishError, models::Config};
 
 pub fn send_to_linkedin(cfg: &Config, content: &str) -> Result<String, PublishError> {
+    validate_credentials(cfg)?;
+    crate::runtime()
+        .map_err(|e| PublishError::definitive(e.to_string()))?
+        .block_on(crate::linkedin::create_text_post(cfg, content))
+}
+
+pub fn validate_credentials(cfg: &Config) -> Result<(), PublishError> {
+    if cfg.linkedin_access_token.is_empty() || cfg.linkedin_author_urn.is_empty() {
+        return Err(PublishError::definitive(
+            "defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN",
+        ));
+    }
     let expires_at = db::linkedin_token_expiry(&cfg.linkedin_access_token).map_err(|error| {
         PublishError::definitive(format!("falha ao consultar a validade do token: {error:#}"))
     })?;
@@ -12,7 +24,7 @@ pub fn send_to_linkedin(cfg: &Config, content: &str) -> Result<String, PublishEr
             "token do LinkedIn vencido; execute login --print-token e atualize LINKEDIN_ACCESS_TOKEN",
         ));
     }
-    crate::tui::block_on(crate::linkedin::create_text_post(cfg, content))
+    Ok(())
 }
 
 pub fn publish(
@@ -43,9 +55,9 @@ pub fn publish(
             Ok(true)
         }
         Err(error) if error.is_definitive() => {
-            db::release_publish(id, &attempt.token).with_context(|| {
-                format!("post #{id} recusado ({error}); falha ao liberar a reserva")
-            })?;
+            db::release_publish(id, &attempt.token, error.is_invalid_post()).with_context(
+                || format!("post #{id} recusado ({error}); falha ao liberar a reserva"),
+            )?;
             Err(error).with_context(|| format!("post #{id} recusado"))
         }
         Err(error) => Err(error).with_context(|| {
@@ -55,11 +67,12 @@ pub fn publish(
 }
 
 pub fn run_due(
+    ids: Vec<i64>,
     now: DateTime<Utc>,
     mut send: impl FnMut(&str) -> Result<String, PublishError>,
     mut report: impl FnMut(i64, Result<bool>),
 ) -> Result<()> {
-    for id in db::due_post_ids(now)? {
+    for id in ids {
         report(id, publish(id, Some(now), &mut send));
     }
     Ok(())
@@ -130,7 +143,11 @@ mod tests {
             li_api_version: "202608".into(),
             ..Config::default()
         };
-        move |content| crate::tui::block_on(create_text_post_at(&cfg, content, url, timeout))
+        move |content| {
+            crate::runtime()
+                .unwrap()
+                .block_on(create_text_post_at(&cfg, content, url, timeout))
+        }
     }
 
     #[test]
@@ -166,6 +183,7 @@ mod tests {
         db::schedule_post(id, due).unwrap();
 
         run_due(
+            db::due_post_ids(due - TimeDelta::seconds(1)).unwrap(),
             due - TimeDelta::seconds(1),
             |_| panic!("envio antecipado"),
             |_, _| panic!("post ainda não venceu"),
@@ -184,6 +202,7 @@ mod tests {
             let worker = scope.spawn(|| {
                 db::replace_test_data_dir(Some(dir));
                 run_due(
+                    db::due_post_ids(due).unwrap(),
                     due,
                     send(&url, Duration::from_secs(5)),
                     |post_id, result| {
@@ -199,6 +218,7 @@ mod tests {
                 PostStatus::Publishing
             );
             run_due(
+                db::due_post_ids(due).unwrap(),
                 due,
                 |_| panic!("envio duplicado"),
                 |_, _| panic!("reserva ignorada"),
@@ -211,6 +231,7 @@ mod tests {
         server.join().unwrap();
 
         run_due(
+            db::due_post_ids(due + TimeDelta::seconds(1)).unwrap(),
             due + TimeDelta::seconds(1),
             |_| panic!("reenvio"),
             |_, _| panic!("post já publicado"),
@@ -219,6 +240,26 @@ mod tests {
         let post = db::get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Posted);
         assert_eq!(post.linkedin_post_id.as_deref(), Some("urn:li:share:42"));
+    }
+
+    #[test]
+    fn invalid_post_pauses_schedule_and_preserves_date() {
+        let _db = TestDb::new("invalid_due");
+        let id = db::insert_post("conteúdo").unwrap();
+        let due = Utc::now() + TimeDelta::hours(1);
+        db::schedule_post(id, due).unwrap();
+        let (url, server) = fake_api(|mut stream| {
+            stream.write_all(b"HTTP/1.1 422 Unprocessable Entity\r\nx-request-id: trace-42\r\nContent-Length: 8\r\n\r\nsigiloso").unwrap();
+        });
+        let err = publish(id, Some(due), send(&url, Duration::from_secs(5))).unwrap_err();
+        server.join().unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("trace-42"));
+        assert!(!message.contains("sigiloso"));
+        let post = db::get_post(id).unwrap().unwrap();
+        assert_eq!(post.scheduled_at, Some(due));
+        assert!(!post.schedule_active);
+        assert!(db::due_post_ids(due).unwrap().is_empty());
     }
 
     #[test]

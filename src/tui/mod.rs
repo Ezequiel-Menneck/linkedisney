@@ -51,14 +51,6 @@ pub fn teardown(mut t: Term) {
     t.show_cursor().ok();
 }
 
-pub fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    rt.block_on(fut)
-}
-
 /// Pressionou Ctrl+C?
 pub fn is_quit(key: &crossterm::event::KeyEvent) -> bool {
     key.kind == KeyEventKind::Press

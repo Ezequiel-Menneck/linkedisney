@@ -43,3 +43,21 @@ pub fn error(msg: &str) {
 pub fn debug(msg: &str) {
     log("DEBUG", msg);
 }
+
+pub fn http_error(provider: &str, response: &reqwest::Response) -> String {
+    let mut message = format!("{provider} respondeu HTTP {}", response.status().as_u16());
+    if let Some(id) = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| {
+            id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    {
+        message.push_str(&format!(" (requisição {id})"));
+    }
+    message
+}

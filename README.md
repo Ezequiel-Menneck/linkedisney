@@ -87,4 +87,6 @@ Para executar a cada minuto em um sistema com cron, adicione uma entrada ao cron
 * * * * * /caminho/linkedisney --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
 ```
 
+O comando valida as credenciais antes de reservar o lote. Conteúdo vazio, texto acima do limite e recusas HTTP 413 ou 422 pausam o agendamento e preservam a data. Revise o texto e use `activate-schedule` ou reagende para voltar a enviar.
+
 O comando tenta os posts ativos que venceram até o início da execução. Se o resultado do envio for incerto, o post permanece reservado. Confira o LinkedIn antes de liberar a reserva. Se o post já estiver publicado, use `reconcile-published 42` com o mesmo workspace e, se disponível, informe `--linkedin-post-id` com o identificador da publicação. O comando atualiza apenas o SQLite. Se o post estiver ausente, use **U** na TUI para liberar uma reserva abandonada. Agendamentos recuperados voltam como **[só local]** e exigem nova ativação.

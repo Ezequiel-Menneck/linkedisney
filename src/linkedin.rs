@@ -11,6 +11,7 @@ pub const MAX_COMMENTARY_CHARS: usize = 3000;
 pub enum PublishErrorKind {
     /// Falha que garante que nada foi publicado (validação local, HTTP 4xx).
     Definitive,
+    InvalidPost,
     /// Não é possível afirmar se o LinkedIn publicou (timeout, conexão, 5xx).
     Uncertain,
 }
@@ -37,7 +38,18 @@ impl PublishError {
     }
 
     pub fn is_definitive(&self) -> bool {
-        self.kind == PublishErrorKind::Definitive
+        self.kind != PublishErrorKind::Uncertain
+    }
+
+    fn invalid_post(message: impl Into<String>) -> Self {
+        Self {
+            kind: PublishErrorKind::InvalidPost,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_invalid_post(&self) -> bool {
+        self.kind == PublishErrorKind::InvalidPost
     }
 }
 
@@ -117,6 +129,7 @@ fn escape_little_text(s: &str) -> String {
 fn classify_error(status: reqwest::StatusCode, message: String) -> PublishError {
     match status.as_u16() {
         408 | 429 => PublishError::uncertain(message),
+        413 | 422 => PublishError::invalid_post(message),
         400..=499 => PublishError::definitive(message),
         _ => PublishError::uncertain(message),
     }
@@ -138,21 +151,16 @@ pub(crate) async fn create_text_post_at(
     url: &str,
     timeout: std::time::Duration,
 ) -> Result<String, PublishError> {
-    if cfg.linkedin_access_token.is_empty() || cfg.linkedin_author_urn.is_empty() {
-        return Err(PublishError::definitive(
-            "defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN",
-        ));
-    }
     // normaliza artefatos de Markdown e valida limites antes de ir pra API
     let content = normalize_commentary(content);
     if content.trim().is_empty() {
-        return Err(PublishError::definitive(
+        return Err(PublishError::invalid_post(
             "conteúdo do post vazio após normalização",
         ));
     }
     let count = count_chars(&content);
     if count > MAX_COMMENTARY_CHARS {
-        return Err(PublishError::definitive(format!(
+        return Err(PublishError::invalid_post(format!(
             "post excede o limite da API do LinkedIn ({} > {} caracteres)",
             count, MAX_COMMENTARY_CHARS
         )));
@@ -201,11 +209,9 @@ pub(crate) async fn create_text_post_at(
         ));
     }
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        crate::log::error(&format!("linkedin: {status}: {text}"));
         return Err(classify_error(
             status,
-            format!("LinkedIn API error ({status}): {text}"),
+            crate::log::http_error("LinkedIn", &resp),
         ));
     }
     let post_id = resp

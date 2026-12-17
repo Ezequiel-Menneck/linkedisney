@@ -106,7 +106,7 @@ fn load_env(path: &Path, required: bool) -> Result<()> {
 
 fn do_login() -> Result<()> {
     let cfg = models::Config::from_env();
-    let logged = tui::block_on(auth::login(&cfg))?;
+    let logged = runtime()?.block_on(auth::login(&cfg))?;
     db::save_linkedin_token_expiry(&logged.access_token, logged.expires_at)
         .context("falha ao salvar a expiração do token do LinkedIn")?;
     eprintln!(
@@ -121,10 +121,17 @@ fn do_login() -> Result<()> {
 fn run_due() -> Result<()> {
     let cfg = models::Config::from_env();
     let now = chrono::Utc::now();
+    let ids = db::due_post_ids(now)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    publishing::validate_credentials(&cfg)?;
+    let runtime = runtime()?;
     let mut failures = 0;
     publishing::run_due(
+        ids,
         now,
-        |content| publishing::send_to_linkedin(&cfg, content),
+        |content| runtime.block_on(linkedin::create_text_post(&cfg, content)),
         |id, result| match result {
             Ok(true) => println!("post #{id} publicado"),
             Ok(false) => {}
@@ -136,4 +143,17 @@ fn run_due() -> Result<()> {
     )?;
     anyhow::ensure!(failures == 0, "{failures} publicação(ões) com erro");
     Ok(())
+}
+
+fn runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+        std::sync::LazyLock::new(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        });
+    RUNTIME
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("falha ao iniciar Tokio: {error}"))
 }

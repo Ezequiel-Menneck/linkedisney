@@ -228,6 +228,24 @@ impl GenerateApp {
         super::toast_set(&mut self.toast, message);
     }
 
+    fn build_dossier(&self) -> Result<String> {
+        let facts = db::list_facts()?;
+        let prefs: Vec<_> = facts
+            .iter()
+            .filter(|f| f.is_preference())
+            .cloned()
+            .collect();
+        let mut posts = db::list_posts(&[PostStatus::Posted])?;
+        posts.extend(db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled])?);
+        let dossier = ai::build_dossier(
+            &self.profile,
+            &ai::select_facts(&self.input, &facts, ai::MAX_FACTS),
+            &prefs[..prefs.len().min(ai::MAX_PREFS)],
+            &ai::select_examples(&self.input, &posts, ai::MAX_EXAMPLES),
+        );
+        Ok(dossier)
+    }
+
     fn send(&mut self) -> Result<()> {
         if self.input.trim().is_empty() {
             return Ok(());
@@ -243,34 +261,32 @@ impl GenerateApp {
             );
             return Ok(());
         }
-        self.history.push(("user".into(), self.input.clone()));
+        let dossier = match self.build_dossier() {
+            Ok(dossier) => dossier,
+            Err(error) => {
+                self.status = format!("falha ao ler o contexto: {error:#}");
+                return Ok(());
+            }
+        };
+        self.history
+            .push(("user".into(), std::mem::take(&mut self.input)));
         self.history_scroll.follow_end();
-        let request = std::mem::take(&mut self.input);
         self.busy = true;
         let cfg = self.cfg.clone();
         let rules = ai::editorial_rules(&self.profile);
-        let facts = db::list_facts().unwrap_or_default();
-        let prefs: Vec<_> = facts
-            .iter()
-            .filter(|f| f.is_preference())
-            .cloned()
-            .collect();
-        let mut posts = db::list_posts(&[PostStatus::Posted]).unwrap_or_default();
-        posts.extend(
-            db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled]).unwrap_or_default(),
-        );
-        let dossier = ai::build_dossier(
-            &self.profile,
-            &ai::select_facts(&request, &facts, ai::MAX_FACTS),
-            &prefs[..prefs.len().min(ai::MAX_PREFS)],
-            &ai::select_examples(&request, &posts, ai::MAX_EXAMPLES),
-        );
         let history = self.history.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_rx = Some(rx);
         crate::log::debug("generate: despachando request p/ thread de IA");
         std::thread::spawn(move || {
-            let mut res = super::block_on(ai::chat(&cfg, &rules, &dossier, &history, None));
+            let runtime = match crate::runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = tx.send(Err(error));
+                    return;
+                }
+            };
+            let mut res = runtime.block_on(ai::chat(&cfg, &rules, &dossier, &history, None));
             // validação determinística: limite de caracteres regenerado em código
             if let Ok(first) = &res
                 && !ai::fits_limit(first)
@@ -282,7 +298,7 @@ impl GenerateApp {
                 ));
                 let shorten = ai::shorten_request(first);
                 let retry =
-                    super::block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
+                    runtime.block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
                 match retry {
                     Ok(second) if ai::fits_limit(&second) => res = Ok(second),
                     Ok(second) => {
@@ -594,7 +610,7 @@ mod tests {
                 let mut body = vec![0; size.unwrap()];
                 reader.read_exact(&mut body).unwrap();
                 let (status, payload) = if response.is_empty() {
-                    ("503 Service Unavailable", "{}".into())
+                    ("503 Service Unavailable", "conteudo-sigiloso".into())
                 } else {
                     ("200 OK", serde_json::json!({
                         "choices": [{"message": {"role": "assistant", "content": response}}]
@@ -619,6 +635,29 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_context_preserves_request_before_dispatch() {
+        let _db = TestDb::new("generate_bad_context");
+        let mut app = GenerateApp::new().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        app.cfg.ai_base_url = format!("http://{}", listener.local_addr().unwrap());
+        app.cfg.ai_api_key = "chave-ficticia".into();
+        db::connect()
+            .unwrap()
+            .execute("DROP TABLE facts", [])
+            .unwrap();
+        app.input = "pedido original".into();
+        app.send().unwrap();
+        assert!(app.status.contains("falha ao ler o contexto"));
+        assert_eq!(app.input, "pedido original");
+        assert!(app.history.is_empty() && !app.busy && app.pending_rx.is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn failed_request_can_be_edited_and_retried_without_a_duplicate_turn() {
         let _db = TestDb::new("generate_retry");
         let mut app = GenerateApp::new().unwrap();
@@ -628,7 +667,11 @@ mod tests {
         wait_reply(&mut app);
         assert_eq!(app.input, "  texto inicial  ");
         assert!(app.history.is_empty());
-        assert!(!app.status.is_empty());
+        assert!(app.status.contains("503"));
+        assert!(!app.status.contains("conteudo-sigiloso"));
+        let log =
+            std::fs::read_to_string(db::prepare_dir().unwrap().join("linkedisney.log")).unwrap();
+        assert!(!log.contains("conteudo-sigiloso"));
 
         app.input = "pedido revisado".into();
         app.send().unwrap();
