@@ -123,6 +123,26 @@ fn classify_error(status: reqwest::StatusCode, message: String) -> PublishError 
 }
 
 pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, PublishError> {
+    create_text_post_at(
+        cfg,
+        content,
+        "https://api.linkedin.com/rest/posts",
+        std::time::Duration::from_secs(30),
+    )
+    .await
+}
+
+pub(crate) async fn create_text_post_at(
+    cfg: &Config,
+    content: &str,
+    url: &str,
+    timeout: std::time::Duration,
+) -> Result<String, PublishError> {
+    if cfg.linkedin_access_token.is_empty() || cfg.linkedin_author_urn.is_empty() {
+        return Err(PublishError::definitive(
+            "defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN",
+        ));
+    }
     // normaliza artefatos de Markdown e valida limites antes de ir pra API
     let content = normalize_commentary(content);
     if content.trim().is_empty() {
@@ -137,7 +157,6 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
             MAX_COMMENTARY_CHARS
         )));
     }
-    let url = "https://api.linkedin.com/rest/posts";
     let body = json!({
         "author": cfg.linkedin_author_urn,
         "commentary": escape_little_text(&content),
@@ -147,11 +166,15 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
         "isReshareDisabledByAuthor": false
     });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| PublishError::definitive(format!("falha ao configurar cliente HTTP: {e}")))?;
     crate::log::debug("linkedin: POST /rest/posts");
     let resp = client
         .post(url)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .header(
             "Authorization",
             format!("Bearer {}", cfg.linkedin_access_token),
@@ -162,24 +185,36 @@ pub async fn create_text_post(cfg: &Config, content: &str) -> Result<String, Pub
         .json(&body)
         .send()
         .await
-        .map_err(|e| PublishError::uncertain(format!("request to LinkedIn API failed: {e}")))?;
+        .map_err(|e| {
+            if e.is_timeout() {
+                PublishError::uncertain("tempo limite da requisição ao LinkedIn atingido")
+            } else {
+                PublishError::uncertain(format!("falha na requisição ao LinkedIn: {e}"))
+            }
+        })?;
 
     let status = resp.status();
-    let resp_h = resp.headers().clone();
-    let text = resp.text().await.unwrap_or_default();
 
     if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
         crate::log::error(&format!("linkedin: {status}: {text}"));
         return Err(classify_error(
             status,
             format!("LinkedIn API error ({status}): {text}"),
         ));
     }
-    let post_id = resp_h
+    let post_id = resp
+        .headers()
         .get("x-restli-id")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| {
+            PublishError::uncertain(
+                "LinkedIn aceitou o envio, mas não retornou um x-restli-id válido",
+            )
+        })?
+        .to_owned();
     crate::log::info(&format!("linkedin: post publicado (external id {post_id})"));
     Ok(post_id)
 }

@@ -4,6 +4,7 @@ mod db;
 mod linkedin;
 mod log;
 mod models;
+mod publishing;
 mod tui;
 
 use std::path::{Path, PathBuf};
@@ -36,6 +37,16 @@ enum Commands {
     Generate,
     /// Posts prontos: postar, agendar, editar ou excluir
     Post,
+    /// Envia agendamentos ativos que já venceram
+    RunDue,
+    /// Ativa o envio de um agendamento local, mesmo se já vencido
+    ActivateSchedule { id: i64 },
+    /// Marca uma publicação pendente após conferir o LinkedIn, sem enviar
+    ReconcilePublished {
+        id: i64,
+        #[arg(long)]
+        linkedin_post_id: Option<String>,
+    },
     /// Login OAuth no LinkedIn (gera access token + author URN)
     Login {
         /// Emite o token em stdout para uso em LINKEDIN_ACCESS_TOKEN
@@ -63,6 +74,20 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Configure) => tui::ConfigureApp::new()?.run(),
         Some(Commands::Generate) => tui::GenerateApp::new()?.run(),
         Some(Commands::Post) => tui::PostApp::new()?.run(),
+        Some(Commands::RunDue) => run_due(),
+        Some(Commands::ActivateSchedule { id }) => {
+            db::activate_schedule(id)?;
+            println!("agendamento #{id} ativo para run-due");
+            Ok(())
+        }
+        Some(Commands::ReconcilePublished {
+            id,
+            linkedin_post_id,
+        }) => {
+            db::reconcile_published(id, linkedin_post_id.as_deref())?;
+            println!("post #{id} marcado como publicado");
+            Ok(())
+        }
         Some(Commands::Login { .. }) => do_login(),
     }
 }
@@ -88,5 +113,25 @@ fn do_login() -> Result<()> {
     );
     eprintln!("Defina no .env: LINKEDIN_AUTHOR_URN={}", logged.author_urn);
     println!("{}", logged.access_token);
+    Ok(())
+}
+
+fn run_due() -> Result<()> {
+    let cfg = models::Config::from_env();
+    let now = chrono::Utc::now();
+    let mut failures = 0;
+    publishing::run_due(
+        now,
+        |content| tui::block_on(linkedin::create_text_post(&cfg, content)),
+        |id, result| match result {
+            Ok(true) => println!("post #{id} publicado"),
+            Ok(false) => {}
+            Err(error) => {
+                failures += 1;
+                eprintln!("{error:#}");
+            }
+        },
+    )?;
+    anyhow::ensure!(failures == 0, "{failures} publicação(ões) com erro");
     Ok(())
 }

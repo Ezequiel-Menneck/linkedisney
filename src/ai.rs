@@ -419,6 +419,7 @@ mod tests {
             id,
             content: content.into(),
             status: PostStatus::parse(status).expect("status de teste válido"),
+            schedule_active: false,
             scheduled_at: None,
             posted_at: None,
             linkedin_post_id: None,
