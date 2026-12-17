@@ -160,3 +160,8 @@ pub struct Post {
     #[allow(dead_code)]
     pub updated_at: DateTime<Utc>,
 }
+
+/// Conta valores escalares Unicode, incluindo quebras de linha.
+pub fn count_chars(text: &str) -> usize {
+    text.chars().count()
+}
