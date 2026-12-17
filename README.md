@@ -1,56 +1,90 @@
 # Linkedisney
 
-O Linkedisney guarda o perfil, a base de conhecimento e os posts no diretório de dados do usuário, independentemente da pasta em que você abre a CLI.
+Crie e refine posts do LinkedIn com IA no terminal. Você pode configurar seu perfil editorial, manter uma base de conhecimento e salvar rascunhos para revisar antes de publicar.
+
+## Instalação
+
+Use Rust e Cargo 1.100.1, versão usada no CI, e um compilador C para construir o SQLite incluído no projeto. No macOS, instale as ferramentas de linha de comando do Xcode. No Linux, instale um compilador C e o linker da distribuição. No Windows com a toolchain MSVC, use as ferramentas de build do Visual Studio para C++.
+
+Na raiz do repositório, instale e confira o comando:
+
+```sh
+cargo install --path . --locked
+linkedisney --help
+```
+
+O executável se chama `linkedisney`. Na instalação padrão do Cargo, ele fica em `~/.cargo/bin` ou `%USERPROFILE%\.cargo\bin`. Inclua esse diretório no `PATH` se o comando estiver indisponível. Para rodar direto do código-fonte, use `cargo run --locked -- --help`.
+
+## Configuração da IA
+
+No macOS e Linux, copie o modelo versionado se ainda não tiver um `.env`:
+
+```sh
+cp -n .env.local .env
+chmod 600 .env
+```
+
+No Windows, copie `.env.local` para `.env` e guarde-o em uma pasta com acesso restrito à sua conta. Preencha `AI_API_KEY` no arquivo privado. Este exemplo usa uma chave fictícia:
+
+```dotenv
+AI_API_KEY=chave-ficticia
+AI_BASE_URL=https://api.openai.com/v1
+AI_MODEL=gpt-4o-mini
+```
+
+`AI_BASE_URL` e `AI_MODEL` são opcionais. Os valores no exemplo são os padrões. Para outro provedor, informe a URL base de uma API compatível com Chat Completions, sem acrescentar `/chat/completions`.
+
+A CLI lê o `.env` do diretório atual. `--env-file ARQUIVO` substitui esse arquivo. Para cada variável, um valor já definido no ambiente tem precedência sobre o arquivo. Depois de carregar a configuração, a aplicação prefere `AI_API_KEY` e recorre a `OPENAI_API_KEY` quando a primeira está vazia ou ausente. As abas **IA** e **LinkedIn** em **Configure** exibem a configuração em uso. Reabra a CLI após alterá-la.
+
+## Gerar e salvar sem publicar
+
+1. Abra `linkedisney configure`. Na aba **Perfil**, use **Enter** para editar e **Ctrl+S** para salvar. Use **Tab** para acessar a aba **Base**, onde **A** adiciona fatos e **P** adiciona preferências.
+2. Abra `linkedisney generate`, escreva o pedido e pressione **Enter**. Use **Ctrl+F** para salvar a resposta como rascunho, **Ctrl+O** para abrir um post salvo e **Esc** para voltar.
+3. Abra `linkedisney post` para revisar o rascunho. Use **Enter** para abrir o detalhe, **E** para editar e **Esc** no editor para escolher entre salvar e descartar. O envio manual exige **P** e confirmação.
+
+Sem subcomando, `linkedisney` abre o menu. Também há acesso direto a `configure`, `generate` e `post`. Login, agendamento e reconciliação são descritos abaixo. As opções globais `--workspace` e `--env-file` funcionam com qualquer subcomando.
+
+### Dados enviados ao provedor de IA
+
+Ao enviar um pedido, a aplicação envia as instruções editoriais, o histórico recente da conversa, os campos preenchidos do perfil, fatos selecionados por relevância, preferências e trechos de posts usados como exemplos. Os exemplos podem vir de rascunhos, agendamentos ou posts publicados. Se o texto ultrapassar a meta editorial, o pedido de revisão também inclui a resposta longa. A chave de IA autentica essas requisições. As credenciais do LinkedIn são usadas nas chamadas de login e publicação ao LinkedIn. Confira o perfil, a Base e os posts antes de enviar informações que deseja manter privadas.
+
+## Login e publicação no LinkedIn
+
+Preencha `LINKEDIN_CLIENT_ID` e `LINKEDIN_CLIENT_SECRET` do aplicativo registrado. Habilite **Sign In with LinkedIn using OpenID Connect** e **Share on LinkedIn**. Cadastre o callback padrão `http://localhost:6555/callback` ou configure `LINKEDIN_REDIRECT_URI` com a mesma URL HTTP local que registrou.
+
+Em um shell compatível com POSIX, capture o token sem exibi-lo no terminal:
+
+```sh
+LINKEDIN_ACCESS_TOKEN="$(linkedisney login --print-token)" && export LINKEDIN_ACCESS_TOKEN
+```
+
+Autorize no navegador, aguarde a confirmação no terminal e configure `LINKEDIN_AUTHOR_URN` com o valor informado. `LINKEDIN_API_VERSION` permite ajustar a versão mensal da API. O login salva a expiração no SQLite, vinculada ao hash do token. Use o mesmo workspace no login e na publicação. Se o token vencer, faça novo login e atualize `LINKEDIN_ACCESS_TOKEN` no ambiente ou no `.env`.
+
+## Armazenamento local
+
+O perfil, a Base, os posts e os metadados de expiração ficam em `linkedisney.db`. A aplicação escreve diagnósticos em `linkedisney.log` e pode rotacioná-lo para `linkedisney.log.1`. O diretório padrão independe da pasta em que você abre a CLI:
 
 - macOS — `~/Library/Application Support/linkedisney`
 - Linux — `$XDG_DATA_HOME/linkedisney` ou `~/.local/share/linkedisney`
 - Windows — `%LOCALAPPDATA%\linkedisney`
 
-Use `linkedisney-rust --workspace /caminho/do/projeto configure` para guardar os dados em `/caminho/do/projeto/.linkedisney`. Use a mesma opção nos demais comandos para acessar esse perfil. Em Unix, a CLI restringe o diretório a `0700` e os arquivos locais a `0600`. No Windows, o armazenamento herda as permissões da pasta pai. Ao usar um workspace no Windows, escolha uma pasta com acesso restrito à sua conta.
-
-## Configuração no .env
-
-Copie o exemplo versionado para um arquivo privado e preencha as variáveis que você usa.
-
-```sh
-cp -n .env.local .env
-chmod 600 .env
-cargo run -- generate
-```
-
-A CLI carrega o `.env` do diretório atual. Use `--env-file /caminho/privado/.env` para indicar outro arquivo. Variáveis já presentes no ambiente têm precedência.
-
-- IA — `AI_API_KEY` ou `OPENAI_API_KEY`, com `AI_BASE_URL` e `AI_MODEL` opcionais.
-- Login OAuth — `LINKEDIN_CLIENT_ID` e `LINKEDIN_CLIENT_SECRET`.
-- Publicação — `LINKEDIN_ACCESS_TOKEN` e `LINKEDIN_AUTHOR_URN`. A versão da API pode ser ajustada com `LINKEDIN_API_VERSION`.
-
-As abas IA e LinkedIn de Configure mostram os valores em uso. Para alterá-los, edite o `.env` e reabra a CLI. Perfil, Base e posts ficam no SQLite.
-
-Para capturar o token sem exibi-lo no terminal, use um shell compatível com POSIX. O login mostra o `LINKEDIN_AUTHOR_URN` para você colocar no `.env`.
-
-```sh
-LINKEDIN_ACCESS_TOKEN="$(linkedisney-rust login --print-token)" && export LINKEDIN_ACCESS_TOKEN
-```
-
-O login abre o navegador após reservar a porta de callback. Cadastre no aplicativo LinkedIn a URL `http://localhost:6555/callback` ou configure `LINKEDIN_REDIRECT_URI` com a mesma URL HTTP local cadastrada. Após autorizar no navegador, aguarde a confirmação no terminal.
-
-O login salva a validade do token no SQLite do workspace, vinculada ao hash do token. Use o mesmo `--workspace` no login e na publicação. Se o token vencer, faça novo login e atualize `LINKEDIN_ACCESS_TOKEN` no ambiente ou no `.env`.
+Use `linkedisney --workspace /caminho/do/projeto configure` para guardar os arquivos em `/caminho/do/projeto/.linkedisney`. Repita a opção nos demais comandos que usam esses dados. O `.env` continua sendo escolhido pelo diretório atual ou por `--env-file`. Em Unix, a CLI restringe o diretório a `0700` e os arquivos locais a `0600`. No Windows, escolha um workspace com permissões de acesso restritas.
 
 ## Agendamento de posts
 
-Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. O envio requer uma execução de `run-due`, que pode rodar com a TUI fechada.
+Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. Para enviar agendamentos vencidos, rode `run-due`, que funciona com a TUI fechada.
 
-Agendamentos gravados antes desta versão aparecem como **[só local]**. Confira o conteúdo e o horário de cada post antes de ativá-lo. Se o horário já venceu, o próximo `run-due` poderá enviar o post assim que ele for ativado.
+Agendamentos criados antes da função de envio automático aparecem como **[só local]**. Confira o conteúdo e o horário antes de ativar cada um. Se o horário já venceu, o próximo `run-due` poderá enviar o post assim que ele for ativado. Os caminhos e o ID abaixo são exemplos fictícios.
 
 ```sh
-linkedisney-rust --workspace /caminho/do/projeto activate-schedule 42
-linkedisney-rust --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
+linkedisney --workspace /caminho/do/projeto activate-schedule 42
+linkedisney --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
 ```
 
-Para rodar a cada minuto, instale o executável e adicione uma entrada ao crontab da sua conta. Use caminhos absolutos e o mesmo workspace que você abriu na TUI. Se usa o diretório de dados padrão, omita `--workspace` em ambos.
+Para executar a cada minuto em um sistema com cron, adicione uma entrada ao crontab da sua conta. Use caminhos absolutos e o mesmo workspace da TUI. Se usa o diretório de dados padrão, omita `--workspace` nos dois lugares.
 
 ```cron
-* * * * * /caminho/linkedisney-rust --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
+* * * * * /caminho/linkedisney --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
 ```
 
-O comando tenta os posts ativos que venceram até o início da execução. Se uma tentativa ficar com resultado incerto, o post permanece reservado. Confira o LinkedIn antes de reconciliar. Se o post já estiver publicado, use `reconcile-published 42` com o mesmo workspace e, se disponível, informe `--linkedin-post-id urn:li:share:123`. O comando só atualiza o SQLite. Se o post estiver ausente, use **U** na TUI para liberar uma reserva abandonada. Agendamentos recuperados voltam como **[só local]** e exigem nova ativação.
+O comando tenta os posts ativos que venceram até o início da execução. Se o resultado do envio for incerto, o post permanece reservado. Confira o LinkedIn antes de liberar a reserva. Se o post já estiver publicado, use `reconcile-published 42` com o mesmo workspace e, se disponível, informe `--linkedin-post-id` com o identificador da publicação. O comando atualiza apenas o SQLite. Se o post estiver ausente, use **U** na TUI para liberar uma reserva abandonada. Agendamentos recuperados voltam como **[só local]** e exigem nova ativação.

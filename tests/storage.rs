@@ -23,7 +23,7 @@ impl TestDir {
     }
 
     fn cli(&self, cwd: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_linkedisney-rust"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_linkedisney"));
         command
             .current_dir(cwd)
             .env("HOME", &self.0)
