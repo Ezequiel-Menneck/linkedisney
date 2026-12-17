@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde_json::json;
 
-use crate::models::Config;
+use crate::models::{Config, count_chars};
 
 /// Limite de caracteres aceitos pelo LinkedIn em post de texto.
 pub const MAX_COMMENTARY_CHARS: usize = 3000;
@@ -150,11 +150,11 @@ pub(crate) async fn create_text_post_at(
             "conteúdo do post vazio após normalização",
         ));
     }
-    if content.chars().count() > MAX_COMMENTARY_CHARS {
+    let count = count_chars(&content);
+    if count > MAX_COMMENTARY_CHARS {
         return Err(PublishError::definitive(format!(
             "post excede o limite da API do LinkedIn ({} > {} caracteres)",
-            content.chars().count(),
-            MAX_COMMENTARY_CHARS
+            count, MAX_COMMENTARY_CHARS
         )));
     }
     let body = json!({
@@ -281,8 +281,16 @@ mod tests {
     fn limite_vazio_e_estouro() {
         assert!(normalize_commentary("").is_empty());
         assert!(normalize_commentary("\n``` \n```\n").is_empty());
-        assert!("a".repeat(MAX_COMMENTARY_CHARS + 1).chars().count() > MAX_COMMENTARY_CHARS);
-        assert!("a".repeat(MAX_COMMENTARY_CHARS).chars().count() <= MAX_COMMENTARY_CHARS);
+        let at_limit = format!("{}\n🙂", "é".repeat(MAX_COMMENTARY_CHARS - 2));
+        assert_eq!(
+            count_chars(&normalize_commentary(&at_limit)),
+            MAX_COMMENTARY_CHARS
+        );
+        assert_eq!(
+            count_chars(&normalize_commentary(&format!("{at_limit}🙂"))),
+            MAX_COMMENTARY_CHARS + 1
+        );
+        assert_eq!(count_chars(&normalize_commentary(" ")), 0);
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl GenerateApp {
                 crate::log::warn(&format!(
                     "resposta excedeu {} chars ({}) — regenerando reduzida",
                     ai::MAX_POST_CHARS,
-                    ai::count_chars(first)
+                    crate::models::count_chars(first)
                 ));
                 let shorten = ai::shorten_request(first);
                 let retry =
@@ -272,16 +272,17 @@ impl GenerateApp {
                     Ok(second) if ai::fits_limit(&second) => res = Ok(second),
                     Ok(second) => {
                         crate::log::warn(&format!(
-                            "regeneração ainda excedeu o limite ({} chars) — usando 1ª resposta",
-                            ai::count_chars(&second)
+                            "regeneração ainda excedeu a meta ({} caracteres)",
+                            crate::models::count_chars(&second)
                         ));
-                        res = Ok(first.clone());
+                        if crate::models::count_chars(&second) < crate::models::count_chars(first) {
+                            res = Ok(second);
+                        }
                     }
                     Err(e) => {
                         crate::log::error(&format!(
                             "regeneração do limite falhou: {e:#} — usando 1ª resposta"
                         ));
-                        res = Ok(first.clone());
                     }
                 }
             }
@@ -382,9 +383,19 @@ impl GenerateApp {
                 super::POSITIVE
             };
             lines.push(Line::from(""));
+            let label = if role == "user" {
+                "você".into()
+            } else {
+                let count = crate::models::count_chars(msg);
+                let warning = if ai::fits_limit(msg) {
+                    ""
+                } else {
+                    " · acima da meta editorial"
+                };
+                format!("IA · {count}/{} caracteres{warning}", ai::MAX_POST_CHARS)
+            };
             lines.push(
-                Line::from(if role == "user" { "você" } else { "IA" })
-                    .style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Line::from(label).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
             );
             for l in Text::from(msg.as_str()) {
                 lines.push(l);

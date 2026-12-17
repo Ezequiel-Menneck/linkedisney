@@ -130,24 +130,16 @@ impl PostApp {
             match k.code {
                 KeyCode::Esc => self.editor_confirm = true,
                 KeyCode::Enter => {
-                    if text.chars().count() >= 2000 {
-                        super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
-                    } else {
-                        text.push('\n');
-                        self.content_scroll.follow_end();
-                    }
+                    text.push('\n');
+                    self.content_scroll.follow_end();
                 }
                 KeyCode::Backspace => {
                     text.pop();
                     self.content_scroll.follow_end();
                 }
                 KeyCode::Char(c) => {
-                    if text.chars().count() < 2000 {
-                        text.push(c);
-                        self.content_scroll.follow_end();
-                    } else {
-                        super::toast_set(&mut self.toast, "post muito longo (máx 2000 chars)");
-                    }
+                    text.push(c);
+                    self.content_scroll.follow_end();
                 }
                 _ => {}
             }
@@ -288,7 +280,11 @@ impl PostApp {
                         if super::copy_to_clipboard(&d.content) {
                             super::toast_set(
                                 &mut self.toast,
-                                format!("post #{0} copiado ({1} chars)", d.id, d.content.len()),
+                                format!(
+                                    "post #{0} copiado ({1} chars)",
+                                    d.id,
+                                    crate::models::count_chars(&d.content)
+                                ),
                             );
                         } else {
                             super::toast_set(&mut self.toast, "sem clipboard disponível");
@@ -716,11 +712,21 @@ impl PostApp {
             area.width.saturating_sub(10),
             area.height.saturating_sub(6),
         );
+        let send_count = crate::models::count_chars(&crate::linkedin::normalize_commentary(text));
+        let warning = if send_count > crate::linkedin::MAX_COMMENTARY_CHARS {
+            " · envio acima do limite"
+        } else {
+            ""
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .title(format!(
-                " editando post ##{id} · {}/2000 chars ",
-                text.chars().count()
+                " post #{id} · {}/{} meta · {}/{} envio{} ",
+                crate::models::count_chars(text),
+                crate::ai::MAX_POST_CHARS,
+                send_count,
+                crate::linkedin::MAX_COMMENTARY_CHARS,
+                warning,
             ))
             .title_bottom(" ↑/↓ · PgUp/PgDn: rolar · Enter: nova linha · Esc: salvar/descartar ")
             .style(Style::default().fg(FOCUS).add_modifier(Modifier::BOLD));
@@ -894,18 +900,17 @@ mod tests {
         let _db = TestDb::new("post_editor_unicode");
         let id = db::insert_post("rascunho").unwrap();
         let mut app = PostApp::new().unwrap();
-        app.editor = Some((id, "é".repeat(1999)));
-
-        app.handle_event(key(KeyCode::Char('a'))).unwrap();
-        let (_, content) = app.editor.as_ref().unwrap();
-        assert_eq!(content.chars().count(), 2000);
-        assert!(content.len() > 2000);
-
+        app.editor = Some((id, "é".repeat(3000)));
         app.handle_event(key(KeyCode::Enter)).unwrap();
-        app.handle_event(key(KeyCode::Char('b'))).unwrap();
+        app.handle_event(key(KeyCode::Char('🙂'))).unwrap();
+        assert_eq!(
+            crate::models::count_chars(&app.editor.as_ref().unwrap().1),
+            3002
+        );
+        app.handle_event(key(KeyCode::Backspace)).unwrap();
+        app.handle_event(key(KeyCode::Backspace)).unwrap();
         let (_, content) = app.editor.as_ref().unwrap();
-        assert_eq!(content.chars().count(), 2000);
-        assert!(!content.ends_with('\n'));
+        assert_eq!(crate::models::count_chars(content), 3000);
     }
 
     fn publish(id: i64, external_id: &str) {

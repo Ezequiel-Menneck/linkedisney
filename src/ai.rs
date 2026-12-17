@@ -297,12 +297,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// O limite? Validação determinística feita em código, não no modelo.
 pub fn fits_limit(text: &str) -> bool {
-    text.chars().count() <= MAX_POST_CHARS
-}
-
-/// Contagem caracter-atribuído (mesma métrica usada aqui e na UI).
-pub fn count_chars(text: &str) -> usize {
-    text.chars().count()
+    crate::models::count_chars(text) <= MAX_POST_CHARS
 }
 
 /// Instrução de revisão pra regeneração quando o texto passou do limite.
@@ -312,7 +307,7 @@ pub fn shorten_request(over: &str) -> String {
          Reescreva a MESMA resposta em no máximo {} caracteres: mantenha o gancho, a ideia central e a \
 voz; corte exemplos redundantes antes de cortar substância. Não traduza e não mude de idioma. \
 Entregue apenas o texto reescrito.\n\n---\n{over}\n---",
-        count_chars(over),
+        crate::models::count_chars(over),
         MAX_POST_CHARS,
         MAX_POST_CHARS,
     )
@@ -389,7 +384,10 @@ pub async fn chat(
         crate::log::error("IA respondeu com conteúdo vazio");
         anyhow::bail!("a IA retornou texto vazio (checar o log)");
     }
-    crate::log::debug(&format!("IA ok: {} chars", choice.message.content.len()));
+    crate::log::debug(&format!(
+        "IA ok: {} chars",
+        crate::models::count_chars(&choice.message.content)
+    ));
     Ok(choice.message.content)
 }
 
@@ -600,11 +598,11 @@ mod tests {
 
     #[test]
     fn limit_boundary() {
-        let ok = "x".repeat(MAX_POST_CHARS);
-        let over = "x".repeat(MAX_POST_CHARS + 1);
+        let ok = "é".repeat(MAX_POST_CHARS);
+        let over = format!("{ok}🙂");
         assert!(fits_limit(&ok));
         assert!(!fits_limit(&over));
-        assert_eq!(count_chars(&ok), MAX_POST_CHARS);
+        assert_eq!(crate::models::count_chars(&ok), MAX_POST_CHARS);
     }
 
     #[test]
@@ -613,7 +611,10 @@ mod tests {
         let req = shorten_request(over);
         assert!(req.contains(over));
         assert!(req.contains("1800"));
-        assert!(req.contains(&format!("({} caracteres)", count_chars(over))));
+        assert!(req.contains(&format!(
+            "({} caracteres)",
+            crate::models::count_chars(over)
+        )));
     }
 
     #[test]
