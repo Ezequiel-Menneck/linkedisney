@@ -9,7 +9,7 @@ mod tui;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -107,9 +107,11 @@ fn load_env(path: &Path, required: bool) -> Result<()> {
 fn do_login() -> Result<()> {
     let cfg = models::Config::from_env();
     let logged = tui::block_on(auth::login(&cfg))?;
+    db::save_linkedin_token_expiry(&logged.access_token, logged.expires_at)
+        .context("falha ao salvar a expiração do token do LinkedIn")?;
     eprintln!(
-        "conectado como {} · token expira em {}s",
-        logged.name, logged.expires_in
+        "Login concluído. O token expira em {} (UTC).",
+        logged.expires_at.format("%Y-%m-%d %H:%M:%S")
     );
     eprintln!("Defina no .env: LINKEDIN_AUTHOR_URN={}", logged.author_urn);
     println!("{}", logged.access_token);
@@ -122,7 +124,7 @@ fn run_due() -> Result<()> {
     let mut failures = 0;
     publishing::run_due(
         now,
-        |content| tui::block_on(linkedin::create_text_post(&cfg, content)),
+        |content| publishing::send_to_linkedin(&cfg, content),
         |id, result| match result {
             Ok(true) => println!("post #{id} publicado"),
             Ok(false) => {}

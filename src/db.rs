@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::models::{FACT, Fact, PREF, Post, PostStatus, Profile};
 
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
     match workspace {
@@ -173,10 +173,40 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE posts ADD COLUMN schedule_active INTEGER NOT NULL DEFAULT 0;",
         )?;
+    }
+    if version < 3 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS linkedin_token_expiry (
+                fingerprint BLOB PRIMARY KEY NOT NULL,
+                expires_at INTEGER NOT NULL
+            );",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
     Ok(())
+}
+
+pub fn save_linkedin_token_expiry(token: &str, expires_at: DateTime<Utc>) -> Result<()> {
+    let hash = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    connect()?.execute(
+        "INSERT INTO linkedin_token_expiry (fingerprint, expires_at) VALUES (?1, ?2)
+         ON CONFLICT(fingerprint) DO UPDATE SET expires_at = excluded.expires_at",
+        params![hash.as_ref(), expires_at.timestamp()],
+    )?;
+    Ok(())
+}
+
+pub fn linkedin_token_expiry(token: &str) -> Result<Option<i64>> {
+    let hash = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let conn = connect()?;
+    Ok(conn
+        .query_row(
+            "SELECT expires_at FROM linkedin_token_expiry WHERE fingerprint = ?1",
+            [hash.as_ref()],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn migrate_unversioned(conn: &rusqlite::Transaction<'_>) -> Result<()> {

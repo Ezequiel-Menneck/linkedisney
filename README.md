@@ -32,6 +32,10 @@ Para capturar o token sem exibi-lo no terminal, use um shell compatível com POS
 LINKEDIN_ACCESS_TOKEN="$(linkedisney-rust login --print-token)" && export LINKEDIN_ACCESS_TOKEN
 ```
 
+O login abre o navegador após reservar a porta de callback. Cadastre no aplicativo LinkedIn a URL `http://localhost:6555/callback` ou configure `LINKEDIN_REDIRECT_URI` com a mesma URL HTTP local cadastrada. Após autorizar no navegador, aguarde a confirmação no terminal.
+
+O login salva a validade do token no SQLite do workspace, vinculada ao hash do token. Use o mesmo `--workspace` no login e na publicação. Se o token vencer, faça novo login e atualize `LINKEDIN_ACCESS_TOKEN` no ambiente ou no `.env`.
+
 ## Agendamento de posts
 
 Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. O envio requer uma execução de `run-due`, que pode rodar com a TUI fechada.

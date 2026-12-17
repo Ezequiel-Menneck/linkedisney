@@ -195,6 +195,11 @@ pub(crate) async fn create_text_post_at(
 
     let status = resp.status();
 
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(PublishError::definitive(
+            "LinkedIn recusou o token; execute login --print-token e atualize LINKEDIN_ACCESS_TOKEN",
+        ));
+    }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         crate::log::error(&format!("linkedin: {status}: {text}"));
