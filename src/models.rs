@@ -148,6 +148,7 @@ pub struct Post {
     pub id: i64,
     pub content: String,
     pub status: PostStatus,
+    pub schedule_active: bool,
     pub scheduled_at: Option<DateTime<Utc>>,
     pub posted_at: Option<DateTime<Utc>>,
     /// ID do post no LinkedIn (preenchido quando publicado).

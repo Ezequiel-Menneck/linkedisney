@@ -31,3 +31,22 @@ Para capturar o token sem exibi-lo no terminal, use um shell compatível com POS
 ```sh
 LINKEDIN_ACCESS_TOKEN="$(linkedisney-rust login --print-token)" && export LINKEDIN_ACCESS_TOKEN
 ```
+
+## Agendamento de posts
+
+Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. O envio requer uma execução de `run-due`, que pode rodar com a TUI fechada.
+
+Agendamentos gravados antes desta versão aparecem como **[só local]**. Confira o conteúdo e o horário de cada post antes de ativá-lo. Se o horário já venceu, o próximo `run-due` poderá enviar o post assim que ele for ativado.
+
+```sh
+linkedisney-rust --workspace /caminho/do/projeto activate-schedule 42
+linkedisney-rust --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
+```
+
+Para rodar a cada minuto, instale o executável e adicione uma entrada ao crontab da sua conta. Use caminhos absolutos e o mesmo workspace que você abriu na TUI. Se usa o diretório de dados padrão, omita `--workspace` em ambos.
+
+```cron
+* * * * * /caminho/linkedisney-rust --workspace /caminho/do/projeto --env-file /caminho/privado/.env run-due
+```
+
+O comando tenta os posts ativos que venceram até o início da execução. Se uma tentativa ficar com resultado incerto, o post permanece reservado. Confira o LinkedIn antes de reconciliar. Se o post já estiver publicado, use `reconcile-published 42` com o mesmo workspace e, se disponível, informe `--linkedin-post-id urn:li:share:123`. O comando só atualiza o SQLite. Se o post estiver ausente, use **U** na TUI para liberar uma reserva abandonada. Agendamentos recuperados voltam como **[só local]** e exigem nova ativação.

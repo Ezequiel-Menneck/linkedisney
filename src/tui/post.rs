@@ -442,110 +442,21 @@ impl PostApp {
         })
     }
 
-    /// Fluxo de publicação com reserva atômica. O callback `publish` só é
-    /// chamado depois de ganharmos a corrida `draft/scheduled -> publishing`.
-    fn publish<F>(&mut self, id: i64, publish: F) -> Result<()>
-    where
-        F: FnOnce(&str) -> std::result::Result<String, crate::linkedin::PublishError>,
-    {
-        // Reserva atômica primeiro: nenhuma transação fica aberta durante o
-        // HTTP e o conteúdo lido abaixo é o estado autoritativo da reserva.
-        let attempt = match crate::db::reserve_for_publish(id) {
-            Ok(Some(attempt)) => attempt,
-            Ok(None) => {
-                super::toast_set(
-                    &mut self.toast,
-                    "post já está sendo publicado ou já foi publicado",
-                );
-                self.reload()?;
-                return Ok(());
-            }
-            Err(e) => {
-                super::toast_set(
-                    &mut self.toast,
-                    format!("falha ao reservar publicação: {e}"),
-                );
-                self.reload()?;
-                return Ok(());
+    fn publish(
+        &mut self,
+        id: i64,
+        send: impl FnOnce(&str) -> Result<String, crate::linkedin::PublishError>,
+    ) -> Result<()> {
+        let message = match crate::publishing::publish(id, None, send) {
+            Ok(true) => format!("post #{id} publicado!"),
+            Ok(false) => "post indisponível para publicação".into(),
+            Err(error) => {
+                crate::log::error(&format!("{error:#}"));
+                format!("{error:#}")
             }
         };
-        let Some(post) = crate::db::get_post(id)? else {
-            super::toast_set(
-                &mut self.toast,
-                format!("post #{id} desapareceu após a reserva"),
-            );
-            self.reload()?;
-            return Ok(());
-        };
-        if post.content.is_empty() {
-            if let Err(e) = crate::db::release_publish(id, &attempt.token) {
-                crate::log::error(&format!(
-                    "falha ao liberar reserva do post vazio #{id}: {e:#}"
-                ));
-            }
-            super::toast_set(&mut self.toast, "post vazio — nada a publicar");
-            self.reload()?;
-            return Ok(());
-        }
-
-        match crate::db::publish_attempt_is_current(id, &attempt.token) {
-            Ok(true) => {}
-            Ok(false) => {
-                super::toast_set(
-                    &mut self.toast,
-                    "a reserva mudou antes do envio; nenhuma requisição foi iniciada",
-                );
-                self.reload()?;
-                return Ok(());
-            }
-            Err(e) => {
-                super::toast_set(
-                    &mut self.toast,
-                    format!("não foi possível validar a reserva: {e}"),
-                );
-                self.reload()?;
-                return Ok(());
-            }
-        }
-
-        super::toast_set(&mut self.toast, "postando...");
-        match publish(&post.content) {
-            Ok(ext) => match crate::db::confirm_published(id, &attempt.token, &ext) {
-                Ok(()) => super::toast_set(&mut self.toast, format!("post #{id} publicado!")),
-                Err(e) => {
-                    // LinkedIn confirmou, mas o banco falhou. Mantemos a reserva
-                    // local e não fazemos retry automático.
-                    crate::log::error(&format!(
-                        "post #{id} publicado no LinkedIn, mas falhou ao salvar localmente: {e:#}"
-                    ));
-                    super::toast_set(
-                        &mut self.toast,
-                        format!(
-                            "publicado no LinkedIn, mas falhou ao salvar local: {e}. NÃO republique."
-                        ),
-                    );
-                }
-            },
-            Err(e) if e.is_definitive() => {
-                if let Err(release_err) = crate::db::release_publish(id, &attempt.token) {
-                    crate::log::error(&format!(
-                        "falha ao desfazer reserva do post #{id}: {release_err:#}"
-                    ));
-                }
-                self.status = format!("erro: {e}");
-            }
-            Err(e) => {
-                // Resultado incerto (timeout/5xx): preserva a reserva local e
-                // não faz retry automático. Não há exactly-once externo.
-                crate::log::error(&format!(
-                    "resultado incerto ao publicar post #{id}: {e:#} — reserva mantida"
-                ));
-                self.status =
-                    format!("erro incerto: {e} — confira o LinkedIn antes de tentar de novo");
-            }
-        }
-        self.reload()?;
-        Ok(())
+        super::toast_set(&mut self.toast, message);
+        self.reload()
     }
 
     fn do_schedule(&mut self, input: &str) -> Result<()> {
@@ -553,14 +464,17 @@ impl PostApp {
             return Ok(());
         };
         let Some(dt) = parse_schedule_input(input) else {
-            super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
+            super::toast_set(
+                &mut self.toast,
+                "data ou hora local inválida ou ambígua; use AAAA-MM-DD HH:MM",
+            );
             return Ok(());
         };
         match crate::db::schedule_post(id, dt) {
             Ok(()) => super::toast_set(
                 &mut self.toast,
                 format!(
-                    "post #{id} agendado para {}",
+                    "post #{id} agendado para {} (envio via run-due)",
                     dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
                 ),
             ),
@@ -572,9 +486,16 @@ impl PostApp {
 
     fn recover_legacy_schedule(&mut self, id: i64, input: &str) -> Result<()> {
         let Some(dt) = parse_schedule_input(input) else {
-            super::toast_set(&mut self.toast, "formato inválido: use AAAA-MM-DD HH:MM");
+            super::toast_set(
+                &mut self.toast,
+                "data ou hora local inválida ou ambígua; use AAAA-MM-DD HH:MM",
+            );
             return Ok(());
         };
+        if dt <= Utc::now() {
+            super::toast_set(&mut self.toast, "escolha um horário futuro");
+            return Ok(());
+        }
         match crate::db::recover_legacy_publish(id, PostStatus::Scheduled, Some(dt)) {
             Ok(previous) => {
                 super::toast_set(&mut self.toast, format!("#{id} recuperado como {previous}"));
@@ -605,7 +526,7 @@ impl PostApp {
 
         let title = match self.filter {
             Filter::Ready => "Rascunhos prontos",
-            Filter::Scheduled => "Agendados",
+            Filter::Scheduled => "Agendados · envio via run-due",
             Filter::Posted => "Postados",
         };
         let items: Vec<ListItem> = self
@@ -623,7 +544,11 @@ impl PostApp {
                     .collect::<String>();
                 let status_tag = match p.status {
                     PostStatus::Scheduled => Span::styled(
-                        format!("{:<9}", "[agendada]"),
+                        if p.schedule_active {
+                            "[agendada]"
+                        } else {
+                            "[só local]"
+                        },
                         Style::default().fg(super::POSITIVE),
                     ),
                     PostStatus::Posted => Span::styled(
@@ -684,9 +609,12 @@ impl PostApp {
         // modais sempre por cima do detalhe/editor
         if let Some(input) = &self.scheduling {
             let caret = if super::blink_on() { "│" } else { "" };
-            let prompt = "AAAA-MM-DD HH:MM";
+            let prompt = format!(
+                "AAAA-MM-DD HH:MM · hora local agora {}",
+                Local::now().format("%H:%M %Z")
+            );
             let input_line = format!("{input}{caret}");
-            let rect = modal_rect(area, &[prompt, &input_line], 52);
+            let rect = modal_rect(area, &[&prompt, &input_line], 52);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(" agendar ")
@@ -695,14 +623,14 @@ impl PostApp {
             f.render_widget(Clear, rect);
             f.render_widget(block, rect);
             f.render_widget(
-                Paragraph::new(vec![Line::from(prompt), Line::from(input_line)])
+                Paragraph::new(vec![Line::from(prompt.as_str()), Line::from(input_line)])
                     .wrap(Wrap { trim: false }),
                 inner,
             );
             let (dy, dx) = super::wrapped_end(input, inner.width as usize);
             cursor = Some((
                 inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
-                inner.y + modal_line_rows(prompt, inner.width as usize) as u16 + dy as u16,
+                inner.y + modal_line_rows(&prompt, inner.width as usize) as u16 + dy as u16,
             ));
         }
         if let Some((id, action)) = &self.confirming_action {
@@ -711,7 +639,7 @@ impl PostApp {
                     "# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)"
                 ),
                 "release" => format!(
-                    "# #{id}: verifique o LinkedIn. A liberação pode duplicar se instância suspensa retomar. Enter: salvo · D/S: escolha destino"
+                    "# #{id}: se já publicado, use reconcile-published {id}. Libere só após verificar o LinkedIn e encerrar o envio anterior. Enter: restaurar · D/S: destino legado"
                 ),
                 "release_draft" => format!(
                     "# recuperar #{id} como rascunho? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: sim · outra: cancelar"
@@ -981,7 +909,7 @@ mod tests {
     }
 
     fn publish(id: i64, external_id: &str) {
-        let attempt = db::reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = db::reserve_for_publish(id, None).unwrap().expect("reserva");
         db::confirm_published(id, &attempt.token, external_id).unwrap();
     }
 
@@ -990,6 +918,7 @@ mod tests {
             id,
             content: "publicado".into(),
             status: PostStatus::Posted,
+            schedule_active: false,
             scheduled_at: Some(Utc::now() - chrono::Duration::hours(1)),
             posted_at: Some(Utc::now()),
             linkedin_post_id: Some("urn:li:share:1".into()),
@@ -1106,7 +1035,7 @@ mod tests {
 
         let id = db::insert_post("rascunho").unwrap();
         // reserva torna o post não editável, forçando falha no UPDATE
-        assert!(db::reserve_for_publish(id).unwrap().is_some());
+        assert!(db::reserve_for_publish(id, None).unwrap().is_some());
 
         let mut app = PostApp::new().unwrap();
         app.editor = Some((id, "texto que não pode ser perdido".into()));
@@ -1131,7 +1060,7 @@ mod tests {
         app.list.select(Some(0));
 
         // outra instância reserva o post antes desta confirmar
-        assert!(db::reserve_for_publish(id).unwrap().is_some());
+        assert!(db::reserve_for_publish(id, None).unwrap().is_some());
 
         let mut called = false;
         app.publish(id, |_| {
@@ -1155,7 +1084,7 @@ mod tests {
         db::schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         // tentativa de resultado incerto: post fica reservado em `publishing`
         assert_eq!(
-            db::reserve_for_publish(id)
+            db::reserve_for_publish(id, None)
                 .unwrap()
                 .map(|attempt| attempt.previous),
             Some(PostStatus::Scheduled)
@@ -1184,6 +1113,7 @@ mod tests {
         let post = db::get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);
         assert_eq!(post.publish_attempt_at, None);
+        assert!(!post.schedule_active);
     }
 
     #[test]

@@ -75,3 +75,39 @@ fn cli_rejects_legacy_import_command() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("unrecognized subcommand 'import'"));
 }
+
+#[test]
+fn scheduled_commands_use_the_same_workspace_and_preserve_unconfirmed_posts() {
+    let test = TestDir::new();
+    let cli = |args: &[&str]| {
+        test.cli(&test.0)
+            .args(["--workspace", "."])
+            .env_remove("LINKEDIN_ACCESS_TOKEN")
+            .env_remove("LINKEDIN_AUTHOR_URN")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(cli(&["run-due"]).status.success());
+    let conn = rusqlite::Connection::open(test.0.join(".linkedisney/linkedisney.db")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO posts (id, status, content, scheduled_at, created_at, updated_at)
+         VALUES (42, 'scheduled', 'post legado', '2000-01-01T00:00:00Z',
+                 '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    assert!(cli(&["run-due"]).status.success());
+    let premature = cli(&["reconcile-published", "42"]);
+    assert!(!premature.status.success());
+
+    assert!(cli(&["activate-schedule", "42"]).status.success());
+    let result = cli(&["run-due"]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN"));
+    let status: String = conn
+        .query_row("SELECT status FROM posts WHERE id = 42", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(status, "scheduled");
+}

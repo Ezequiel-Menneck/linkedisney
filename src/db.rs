@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::models::{FACT, Fact, PREF, Post, PostStatus, Profile};
 
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
     match workspace {
@@ -35,7 +35,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
+pub(crate) fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
     TEST_DATA_DIR.with(|slot| slot.replace(next))
 }
 
@@ -165,8 +165,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     // Outra instância pode ter migrado o banco enquanto aguardávamos o bloqueio.
-    if schema_version(&tx)? == 0 {
+    let version = schema_version(&tx)?;
+    if version == 0 {
         migrate_unversioned(&tx)?;
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "ALTER TABLE posts ADD COLUMN schedule_active INTEGER NOT NULL DEFAULT 0;",
+        )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -348,7 +354,7 @@ pub fn save_profile(p: &Profile) -> Result<()> {
     Ok(())
 }
 
-const POST_COLS: &str = "id, content, status, scheduled_at, posted_at, linkedin_post_id, publish_attempt_at, created_at, updated_at";
+const POST_COLS: &str = "id, content, status, scheduled_at, posted_at, linkedin_post_id, publish_attempt_at, created_at, updated_at, schedule_active";
 
 fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
     let dt = |i: usize| -> DateTime<Utc> {
@@ -384,6 +390,7 @@ fn row_to_post(r: &rusqlite::Row) -> rusqlite::Result<Post> {
             .and_then(|s| parse_ts(s).ok()),
         created_at: dt(7),
         updated_at: dt(8),
+        schedule_active: r.get(9)?,
     })
 }
 
@@ -445,7 +452,7 @@ pub fn update_post_content(id: i64, content: &str) -> Result<()> {
 pub fn revert_to_draft(id: i64) -> Result<()> {
     let conn = connect()?;
     let changed = conn.execute(
-        "UPDATE posts SET status = 'draft', scheduled_at = NULL, updated_at = ?1
+        "UPDATE posts SET status = 'draft', scheduled_at = NULL, schedule_active = 0, updated_at = ?1
          WHERE id = ?2 AND status = 'scheduled'",
         params![Utc::now().to_rfc3339(), id],
     )?;
@@ -454,17 +461,46 @@ pub fn revert_to_draft(id: i64) -> Result<()> {
 }
 
 pub fn schedule_post(id: i64, at: DateTime<Utc>) -> Result<()> {
+    let now = Utc::now();
+    ensure!(at > now, "escolha um horário futuro");
     let conn = connect()?;
     let changed = conn.execute(
-        "UPDATE posts SET status = 'scheduled', scheduled_at = ?1, updated_at = ?2
+        "UPDATE posts SET status = 'scheduled', scheduled_at = ?1, schedule_active = 1, updated_at = ?2
          WHERE id = ?3 AND status IN ('draft', 'scheduled')",
-        params![at.to_rfc3339(), Utc::now().to_rfc3339(), id],
+        params![at.to_rfc3339(), now.to_rfc3339(), id],
     )?;
     ensure!(
         changed > 0,
         "post #{id} não pode ser agendado no status atual"
     );
     Ok(())
+}
+
+pub fn activate_schedule(id: i64) -> Result<()> {
+    let conn = connect()?;
+    let changed = conn.execute(
+        "UPDATE posts SET schedule_active = 1, updated_at = ?1
+         WHERE id = ?2 AND status = 'scheduled' AND julianday(scheduled_at) IS NOT NULL",
+        params![Utc::now().to_rfc3339(), id],
+    )?;
+    ensure!(
+        changed > 0,
+        "post #{id} não tem agendamento válido para ativar"
+    );
+    Ok(())
+}
+
+pub fn due_post_ids(now: DateTime<Utc>) -> Result<Vec<i64>> {
+    let conn = connect()?;
+    let mut stmt = conn.prepare(
+        "SELECT id FROM posts WHERE status = 'scheduled' AND schedule_active = 1
+          AND julianday(scheduled_at) <= julianday(?1)
+         ORDER BY julianday(scheduled_at), id",
+    )?;
+    let ids = stmt
+        .query_map([now.to_rfc3339()], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
 }
 
 /// Reserva vencedora de uma publicação: identifica a tentativa e guarda o
@@ -480,19 +516,40 @@ pub struct PublishAttempt {
 /// Reserva atômica para publicação: `draft`/`scheduled` -> `publishing`.
 /// Retorna a tentativa que ganhou a reserva local. Isso não garante publicação
 /// exactly-once no serviço externo.
-pub fn reserve_for_publish(id: i64) -> Result<Option<PublishAttempt>> {
+pub fn reserve_for_publish(
+    id: i64,
+    due_at: Option<DateTime<Utc>>,
+) -> Result<Option<PublishAttempt>> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let previous = match tx.query_row("SELECT status FROM posts WHERE id = ?1", [id], |r| {
-        r.get::<_, String>(0)
-    }) {
-        Ok(raw) => PostStatus::parse(&raw),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(e.into()),
-    };
-    let Some(previous) = previous.filter(|s| s.is_open()) else {
+    let row = tx
+        .query_row(
+            "SELECT status, scheduled_at, schedule_active FROM posts WHERE id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((status, scheduled_at, active)) = row else {
         return Ok(None);
     };
+    let Some(previous) = PostStatus::parse(&status).filter(|s| s.is_open()) else {
+        return Ok(None);
+    };
+    if let Some(now) = due_at
+        && (previous != PostStatus::Scheduled
+            || !active
+            || !scheduled_at
+                .and_then(|at| parse_ts(at).ok())
+                .is_some_and(|at| at <= now))
+    {
+        return Ok(None);
+    }
     let now = Utc::now().to_rfc3339();
     let changed = tx.execute(
         "UPDATE posts
@@ -518,14 +575,27 @@ pub fn reserve_for_publish(id: i64) -> Result<Option<PublishAttempt>> {
 /// Confirma publicação externa bem-sucedida: `publishing` -> `posted`.
 /// Só aceita a confirmação da tentativa vigente (token) e limpa os metadados.
 pub fn confirm_published(id: i64, token: &str, linkedin_id: &str) -> Result<()> {
+    ensure!(
+        !linkedin_id.trim().is_empty(),
+        "ID da publicação está vazio"
+    );
+    mark_published(id, Some(token), Some(linkedin_id))
+}
+
+pub fn reconcile_published(id: i64, linkedin_id: Option<&str>) -> Result<()> {
+    let linkedin_id = linkedin_id.map(str::trim).filter(|id| !id.is_empty());
+    mark_published(id, None, linkedin_id)
+}
+
+fn mark_published(id: i64, token: Option<&str>, linkedin_id: Option<&str>) -> Result<()> {
     let conn = connect()?;
     let now = Utc::now().to_rfc3339();
     let changed = conn.execute(
-        "UPDATE posts SET status = 'posted', posted_at = ?1, scheduled_at = NULL,
+        "UPDATE posts SET status = 'posted', posted_at = ?1, scheduled_at = NULL, schedule_active = 0,
                           linkedin_post_id = ?2, publish_previous_status = NULL,
                           publish_attempt_at = NULL, publish_attempt_token = NULL,
                           updated_at = ?1
-         WHERE id = ?3 AND status = 'publishing' AND publish_attempt_token = ?4",
+         WHERE id = ?3 AND status = 'publishing' AND (?4 IS NULL OR publish_attempt_token = ?4)",
         params![now, linkedin_id, id, token],
     )?;
     ensure!(
@@ -740,7 +810,7 @@ fn finish_publish_recovery(
 ) -> Result<()> {
     let changed = if let Some(token) = token {
         tx.execute(
-            "UPDATE posts SET status = ?1, scheduled_at = ?2,
+            "UPDATE posts SET status = ?1, scheduled_at = ?2, schedule_active = 0,
                               publish_previous_status = NULL, publish_attempt_at = NULL,
                               publish_attempt_token = NULL, updated_at = ?3
              WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token = ?5",
@@ -755,7 +825,7 @@ fn finish_publish_recovery(
     } else {
         tx.execute(
             "UPDATE posts SET status = ?1, publish_previous_status = NULL,
-                          scheduled_at = ?2, publish_attempt_at = NULL,
+                          scheduled_at = ?2, schedule_active = 0, publish_attempt_at = NULL,
                           publish_attempt_token = NULL, updated_at = ?3
          WHERE id = ?4 AND status = 'publishing' AND publish_attempt_token IS NULL",
             params![previous.as_str(), scheduled_at, Utc::now().to_rfc3339(), id],
@@ -922,6 +992,40 @@ mod tests {
     }
 
     #[test]
+    fn migrated_schedules_require_individual_activation() {
+        let _db = TestDb::new("schedule_activation");
+        let id = insert_post("conteúdo").unwrap();
+        let due = Utc::now() - chrono::TimeDelta::hours(1);
+        let conn = connect().unwrap();
+        conn.execute_batch(
+            "ALTER TABLE posts DROP COLUMN schedule_active; PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE posts SET status = 'scheduled', scheduled_at = ?1 WHERE id = ?2",
+            params![due.to_rfc3339(), id],
+        )
+        .unwrap();
+
+        let now = Utc::now();
+        let post = get_post(id).unwrap().unwrap();
+        assert_eq!(post.scheduled_at, Some(due));
+        assert!(!post.schedule_active);
+        assert!(due_post_ids(now).unwrap().is_empty());
+        assert!(reserve_for_publish(id, Some(now)).unwrap().is_none());
+        assert!(schedule_post(id, due).is_err());
+
+        activate_schedule(id).unwrap();
+        assert_eq!(due_post_ids(now).unwrap(), [id]);
+        revert_to_draft(id).unwrap();
+        assert!(reserve_for_publish(id, Some(now)).unwrap().is_none());
+        assert!(activate_schedule(id).is_err());
+
+        schedule_post(id, now + chrono::TimeDelta::hours(1)).unwrap();
+        assert!(reserve_for_publish(id, Some(now)).unwrap().is_none());
+    }
+
+    #[test]
     fn legacy_migration_rolls_back_when_a_later_step_fails() {
         let _db = TestDb::new("legacy_rollback");
         let legacy = legacy_db();
@@ -1048,7 +1152,7 @@ mod tests {
     }
 
     fn publish(id: i64, external_id: &str) {
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         confirm_published(id, &attempt.token, external_id).unwrap();
     }
 
@@ -1082,7 +1186,7 @@ mod tests {
 
         assert!(update_post_content(id, "alterado").is_err());
         assert!(schedule_post(id, Utc::now()).is_err());
-        assert!(reserve_for_publish(id).unwrap().is_none());
+        assert!(reserve_for_publish(id, None).unwrap().is_none());
         assert!(confirm_published(id, "token", "urn:li:share:2").is_err());
         assert!(revert_to_draft(id).is_err());
 
@@ -1112,11 +1216,11 @@ mod tests {
         let id = insert_post("concorrente").unwrap();
 
         assert!(
-            reserve_for_publish(id).unwrap().is_some(),
+            reserve_for_publish(id, None).unwrap().is_some(),
             "primeira reserva vence"
         );
         assert!(
-            reserve_for_publish(id).unwrap().is_none(),
+            reserve_for_publish(id, None).unwrap().is_none(),
             "segunda reserva não deve vencer"
         );
         assert_eq!(
@@ -1131,7 +1235,7 @@ mod tests {
 
         let id = insert_post("reservar").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         assert_eq!(attempt.previous, PostStatus::Scheduled);
         assert!(!attempt.token.is_empty());
         assert!(get_post(id).unwrap().unwrap().publish_attempt_at.is_some());
@@ -1229,7 +1333,7 @@ mod tests {
     fn normal_reconciliation_rejects_missing_timestamp() {
         let _db = TestDb::new("db_reconcile_missing_timestamp");
         let id = insert_post("atual").unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         let conn = connect().unwrap();
         conn.execute(
             "UPDATE posts SET publish_attempt_at = NULL WHERE id = ?1",
@@ -1246,7 +1350,7 @@ mod tests {
     fn normal_reconciliation_rejects_invalid_timestamp() {
         let _db = TestDb::new("db_reconcile_invalid_timestamp");
         let id = insert_post("atual").unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         let conn = connect().unwrap();
         conn.execute(
             "UPDATE posts SET publish_attempt_at = 'not-a-timestamp' WHERE id = ?1",
@@ -1263,7 +1367,7 @@ mod tests {
     fn normal_reconciliation_rejects_recent_tokenized_attempt() {
         let _db = TestDb::new("db_reconcile_recent_token");
         let id = insert_post("atual").unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
 
         assert!(reconcile_publish(id).is_err());
         assert!(publish_attempt_is_current(id, &attempt.token).unwrap());
@@ -1273,7 +1377,7 @@ mod tests {
     fn legacy_recovery_rejects_current_token_even_with_invalid_timestamp() {
         let _db = TestDb::new("db_legacy_rejects_current");
         let id = insert_post("atual").unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         let conn = connect().unwrap();
         conn.execute(
             "UPDATE posts SET publish_attempt_at = 'not-a-timestamp' WHERE id = ?1",
@@ -1320,7 +1424,7 @@ mod tests {
 
         let id = insert_post("liberar").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         assert_eq!(
             release_publish(id, &attempt.token).unwrap(),
             PostStatus::Scheduled
@@ -1337,7 +1441,7 @@ mod tests {
         let _db = TestDb::new("db_reconcile_recent");
 
         let id = insert_post("em voo").unwrap();
-        assert!(reserve_for_publish(id).unwrap().is_some());
+        assert!(reserve_for_publish(id, None).unwrap().is_some());
 
         // tentativa recém-iniciada: pode estar em execução em outra instância
         assert!(reconcile_publish(id).is_err());
@@ -1353,12 +1457,14 @@ mod tests {
 
         let id = insert_post("abandonado").unwrap();
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
-        let attempt = reserve_for_publish(id).unwrap().expect("reserva");
+        let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         backdate_attempt(id, PUBLISH_STALE_AFTER_SECS + 60);
 
         assert_eq!(reconcile_publish(id).unwrap(), PostStatus::Scheduled);
         assert!(confirm_published(id, &attempt.token, "urn:li:share:old").is_err());
-        let next = reserve_for_publish(id).unwrap().expect("nova reserva");
+        let next = reserve_for_publish(id, None)
+            .unwrap()
+            .expect("nova reserva");
         assert!(release_publish(id, &attempt.token).is_err());
         assert!(confirm_published(id, &next.token, "urn:li:share:new").is_ok());
         let post = get_post(id).unwrap().unwrap();
@@ -1375,7 +1481,7 @@ mod tests {
         assert!(get_post(open).unwrap().is_none());
 
         let publishing = insert_post("em voo").unwrap();
-        assert!(reserve_for_publish(publishing).unwrap().is_some());
+        assert!(reserve_for_publish(publishing, None).unwrap().is_some());
         assert!(delete_post(publishing).is_err());
         assert_eq!(
             get_post(publishing).unwrap().unwrap().status,
