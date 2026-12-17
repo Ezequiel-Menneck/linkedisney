@@ -41,7 +41,7 @@ pub struct PostApp {
 impl PostApp {
     pub fn new() -> Result<Self> {
         let mut app = Self {
-            cfg: crate::db::load_config()?.resolved(),
+            cfg: crate::models::Config::from_env(),
             filter: Filter::Ready,
             posts: vec![],
             list: ListState::default(),

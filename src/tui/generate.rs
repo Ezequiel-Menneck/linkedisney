@@ -38,7 +38,7 @@ impl GenerateApp {
         let mut history_scroll = TextScroll::default();
         history_scroll.follow_end();
         Ok(Self {
-            cfg: db::load_config()?.resolved(),
+            cfg: crate::models::Config::from_env(),
             profile: db::load_profile()?,
             history: vec![(
                 "assistant".into(),
@@ -224,7 +224,7 @@ impl GenerateApp {
         if !self.cfg.ai_ready() {
             super::toast_set(
                 &mut self.toast,
-                "Chave de IA ausente. Use --env-file .env ou exporte AI_API_KEY.",
+                "Chave de IA ausente. Defina AI_API_KEY no .env e reabra.",
             );
             return Ok(());
         }

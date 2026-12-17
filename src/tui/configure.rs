@@ -57,7 +57,7 @@ impl ConfigureApp {
     pub fn new() -> Result<Self> {
         Ok(Self {
             profile: db::load_profile()?,
-            cfg: db::load_config()?,
+            cfg: Config::from_env(),
             tab: 0,
             field: 0,
             first_field: 0,
@@ -113,7 +113,7 @@ impl ConfigureApp {
             return Ok(Flow::Exit);
         }
         let n_fields = self.fields_len();
-        if self.editing && self.tab != 3 {
+        if self.editing {
             if self.field_scroll.handle(k.code) {
                 return Ok(Flow::Continue);
             }
@@ -160,7 +160,7 @@ impl ConfigureApp {
                 self.save()?;
                 super::toast_set(&mut self.toast, "salvo!");
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if self.tab == 0 => {
                 self.editing = true;
                 self.field_scroll.follow_end();
             }
@@ -293,24 +293,17 @@ impl ConfigureApp {
     }
 
     fn value_mut(&mut self) -> &mut String {
-        match self.tab {
-            0 => match self.field {
-                0 => &mut self.profile.name,
-                1 => &mut self.profile.role,
-                2 => &mut self.profile.bio,
-                3 => &mut self.profile.industry,
-                4 => &mut self.profile.audience,
-                5 => &mut self.profile.topics,
-                6 => &mut self.profile.tone,
-                7 => &mut self.profile.language,
-                8 => &mut self.profile.voice_prefs,
-                _ => &mut self.profile.goals,
-            },
-            1 => match self.field {
-                0 => &mut self.cfg.ai_base_url,
-                _ => &mut self.cfg.ai_model,
-            },
-            _ => &mut self.cfg.linkedin_author_urn,
+        match self.field {
+            0 => &mut self.profile.name,
+            1 => &mut self.profile.role,
+            2 => &mut self.profile.bio,
+            3 => &mut self.profile.industry,
+            4 => &mut self.profile.audience,
+            5 => &mut self.profile.topics,
+            6 => &mut self.profile.tone,
+            7 => &mut self.profile.language,
+            8 => &mut self.profile.voice_prefs,
+            _ => &mut self.profile.goals,
         }
     }
 
@@ -337,9 +330,7 @@ impl ConfigureApp {
     }
 
     fn save(&self) -> Result<()> {
-        db::save_profile(&self.profile)?;
-        db::save_config(&self.cfg)?;
-        Ok(())
+        db::save_profile(&self.profile)
     }
 
     pub fn render(&mut self, f: &mut ratatui::Frame) -> Option<super::CursorPos> {
@@ -416,22 +407,24 @@ impl ConfigureApp {
 
         let hint = match self.tab {
             0 => "informe aqui quem você é — a IA usa esses campos para gerar seus posts",
-            1 => "defina AI_API_KEY ou OPENAI_API_KEY no ambiente",
-            2 => "defina LINKEDIN_ACCESS_TOKEN no ambiente",
+            1 => "configure a IA no .env",
+            2 => "configure o LinkedIn no .env",
             _ => "",
         };
         let status = if self.status.is_empty() { hint.to_string() } else { self.status.clone() };
-        f.render_widget(
-            Paragraph::new(super::help_line(&[
+        let controls = if self.tab == 0 {
+            super::help_line(&[
                 ("←/→", "tab"),
                 ("↑/↓", "campo"),
                 ("PgUp/PgDn", "texto"),
                 ("Enter", "editar"),
                 ("Ctrl+S", "salvar"),
                 ("Esc", "salvar e voltar"),
-            ]) + &format!("   {status}")),
-            chunks[2],
-        );
+            ])
+        } else {
+            super::help_line(&[("←/→", "tab"), ("↑/↓", "campo"), ("PgUp/PgDn", "texto"), ("Esc", "voltar")])
+        };
+        f.render_widget(Paragraph::new(format!("{controls}   {status}")), chunks[2]);
         cursor
     }
 }
