@@ -39,7 +39,7 @@ pub(crate) fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
     TEST_DATA_DIR.with(|slot| slot.replace(next))
 }
 
-fn data_dir() -> Result<PathBuf> {
+pub(crate) fn data_dir() -> Result<PathBuf> {
     #[cfg(test)]
     if let Some(path) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
         return Ok(path);

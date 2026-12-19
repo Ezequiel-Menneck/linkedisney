@@ -39,6 +39,8 @@ enum Commands {
     Post,
     /// Envia agendamentos ativos que já venceram
     RunDue,
+    /// Mostra o caminho do log usado pelo workspace atual
+    LogPath,
     /// Ativa o envio de um agendamento local, mesmo se já vencido
     ActivateSchedule { id: i64 },
     /// Marca uma publicação pendente após conferir o LinkedIn, sem enviar
@@ -57,6 +59,7 @@ enum Commands {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
+        log::error(&format!("{e:#}"));
         eprintln!("erro: {e:#}");
         std::process::exit(1);
     }
@@ -64,6 +67,10 @@ fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     db::init(cli.workspace.as_deref())?;
+    if matches!(&cli.command, Some(Commands::LogPath)) {
+        println!("{}", log::path()?.display());
+        return Ok(());
+    }
     if let Some(path) = cli.env_file {
         load_env(&path, true)?;
     } else {
@@ -75,8 +82,10 @@ fn run(cli: Cli) -> Result<()> {
         Some(Commands::Generate) => tui::GenerateApp::new()?.run(),
         Some(Commands::Post) => tui::PostApp::new()?.run(),
         Some(Commands::RunDue) => run_due(),
+        Some(Commands::LogPath) => Ok(()),
         Some(Commands::ActivateSchedule { id }) => {
             db::activate_schedule(id)?;
+            log::info(&format!("agendamento #{id} ativado para run-due"));
             println!("agendamento #{id} ativo para run-due");
             Ok(())
         }
@@ -85,6 +94,7 @@ fn run(cli: Cli) -> Result<()> {
             linkedin_post_id,
         }) => {
             db::reconcile_published(id, linkedin_post_id.as_deref())?;
+            log::info(&format!("post #{id} reconciliado como publicado"));
             println!("post #{id} marcado como publicado");
             Ok(())
         }
@@ -121,7 +131,12 @@ fn do_login() -> Result<()> {
 fn run_due() -> Result<()> {
     let cfg = models::Config::from_env();
     let now = chrono::Utc::now();
+    log::info("run-due iniciado");
     let ids = db::due_post_ids(now)?;
+    log::info(&format!(
+        "run-due encontrou {} agendamento(s) ativo(s) vencido(s)",
+        ids.len()
+    ));
     if ids.is_empty() {
         return Ok(());
     }
@@ -133,15 +148,23 @@ fn run_due() -> Result<()> {
         now,
         |content| runtime.block_on(linkedin::create_text_post(&cfg, content)),
         |id, result| match result {
-            Ok(true) => println!("post #{id} publicado"),
-            Ok(false) => {}
+            Ok(true) => {
+                log::info(&format!("run-due: post #{id} publicado"));
+                println!("post #{id} publicado");
+            }
+            Ok(false) => log::info(&format!("run-due: post #{id} deixou de estar disponível")),
             Err(error) => {
                 failures += 1;
+                log::error(&format!("run-due: post #{id}: {error:#}"));
                 eprintln!("{error:#}");
             }
         },
     )?;
-    anyhow::ensure!(failures == 0, "{failures} publicação(ões) com erro");
+    anyhow::ensure!(
+        failures == 0,
+        "run-due encerrou com {failures} publicação(ões) com erro"
+    );
+    log::info("run-due concluído");
     Ok(())
 }
 

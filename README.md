@@ -15,6 +15,29 @@ linkedisney --help
 
 O executável se chama `linkedisney`. Na instalação padrão do Cargo, ele fica em `~/.cargo/bin` ou `%USERPROFILE%\.cargo\bin`. Inclua esse diretório no `PATH` se o comando estiver indisponível. Para rodar direto do código-fonte, use `cargo run --locked -- --help`.
 
+## Referência de comandos
+
+Use `linkedisney` se o executável estiver no `PATH`. Na raiz do projeto, você também pode trocar `linkedisney` por `cargo run --` ou por `./target/release/linkedisney` depois de rodar `cargo build --release --locked`. O `--` em `cargo run --` separa as opções do Cargo das opções do app.
+
+| Comando | O que faz |
+| --- | --- |
+| `linkedisney` | Abre o menu da interface de terminal. |
+| `linkedisney configure` | Abre a configuração do perfil editorial e da Base de fatos e preferências. Também mostra a configuração de IA e LinkedIn em uso. |
+| `linkedisney generate` | Abre a conversa com a IA para criar e revisar posts. Use **Enter** para enviar o pedido, **Ctrl+F** para salvar como rascunho e **Ctrl+O** para abrir um post salvo. |
+| `linkedisney post` | Abre a lista de posts para revisar, editar, excluir, agendar ou publicar manualmente. Use **S** para agendar e **P** para publicar mediante confirmação. |
+| `linkedisney login --print-token` | Abre o navegador para autorizar o app no LinkedIn. Emite o token para você colocar em `LINKEDIN_ACCESS_TOKEN` e informa o valor de `LINKEDIN_AUTHOR_URN` no terminal. Use também para renovar o token. |
+| `linkedisney run-due` | Tenta publicar todos os agendamentos ativos que já venceram e encerra. É o comando que o cron chama e funciona com a interface fechada. |
+| `linkedisney activate-schedule 42` | Ativa o envio automático do agendamento já existente de ID `42`. Se o horário já passou, o próximo `run-due` pode enviá-lo. |
+| `linkedisney reconcile-published 42` | Depois de confirmar no LinkedIn que o post pendente foi publicado, marca o ID local `42` como publicado sem fazer outro envio. Se tiver a identificação remota, acrescente `--linkedin-post-id urn:li:share:123`. |
+| `linkedisney log-path` | Mostra o caminho absoluto do log usado pelo app. |
+| `linkedisney --help` ou `linkedisney help` | Lista os comandos e as opções. Use `linkedisney login --help` ou `linkedisney help login` para ver a ajuda de um comando específico. |
+| `linkedisney --version` | Mostra a versão do executável. |
+
+### Opções globais
+
+- `--env-file ARQUIVO` escolhe o arquivo de configuração. Por exemplo, `cargo run -- --env-file .env login --print-token`. Sem a opção, o app procura o `.env` na pasta atual.
+- `--workspace DIRETÓRIO` guarda o banco e os logs em `DIRETÓRIO/.linkedisney`. Use o mesmo workspace na interface, no login e no cron para acessar os mesmos dados.
+
 ## Configuração da IA
 
 No macOS e Linux, copie o modelo versionado se ainda não tiver um `.env`:
@@ -42,8 +65,6 @@ A CLI lê o `.env` do diretório atual. `--env-file ARQUIVO` substitui esse arqu
 2. Abra `linkedisney generate`, escreva o pedido e pressione **Enter**. Use **Ctrl+F** para salvar a resposta como rascunho, **Ctrl+O** para abrir um post salvo e **Esc** para voltar.
 3. Abra `linkedisney post` para revisar o rascunho. Use **Enter** para abrir o detalhe, **E** para editar e **Esc** no editor para escolher entre salvar e descartar. O envio manual exige **P** e confirmação.
 
-Sem subcomando, `linkedisney` abre o menu. Também há acesso direto a `configure`, `generate` e `post`. Login, agendamento e reconciliação são descritos abaixo. As opções globais `--workspace` e `--env-file` funcionam com qualquer subcomando.
-
 ### Dados enviados ao provedor de IA
 
 Ao enviar um pedido, a aplicação envia as instruções editoriais, o histórico recente da conversa, os campos preenchidos do perfil, fatos selecionados por relevância, preferências e trechos de posts usados como exemplos. Os exemplos podem vir de rascunhos, agendamentos ou posts publicados. Se o texto ultrapassar a meta editorial, o pedido de revisão também inclui a resposta longa. A chave de IA autentica essas requisições. As credenciais do LinkedIn são usadas nas chamadas de login e publicação ao LinkedIn. Confira o perfil, a Base e os posts antes de enviar informações que deseja manter privadas.
@@ -70,9 +91,11 @@ O perfil, a Base, os posts e os metadados de expiração ficam em `linkedisney.d
 
 Use `linkedisney --workspace /caminho/do/projeto configure` para guardar os arquivos em `/caminho/do/projeto/.linkedisney`. Repita a opção nos demais comandos que usam esses dados. O `.env` continua sendo escolhido pelo diretório atual ou por `--env-file`. Em Unix, a CLI restringe o diretório a `0700` e os arquivos locais a `0600`. No Windows, escolha um workspace com permissões de acesso restritas.
 
+Para descobrir qual arquivo a instância usa, rode `linkedisney log-path` com o mesmo `--workspace` da TUI, caso tenha usado essa opção. Em um shell POSIX, acompanhe o arquivo com `tail -F "$(linkedisney log-path)"`.
+
 ## Agendamento de posts
 
-Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. Para enviar agendamentos vencidos, rode `run-due`, que funciona com a TUI fechada.
+Na aba **Post**, use **S** para escolher uma data futura no horário local. O horário é salvo em UTC. Para enviar agendamentos vencidos, rode `run-due`, que funciona com a TUI fechada. Deixar a TUI aberta também requer uma execução externa do comando. O log registra o agendamento, a ativação, a quantidade de itens vencidos e o resultado do processamento.
 
 Agendamentos criados antes da função de envio automático aparecem como **[só local]**. Confira o conteúdo e o horário antes de ativar cada um. Se o horário já venceu, o próximo `run-due` poderá enviar o post assim que ele for ativado. Os caminhos e o ID abaixo são exemplos fictícios.
 
