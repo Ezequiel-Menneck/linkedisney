@@ -104,6 +104,14 @@ fn scheduled_commands_use_the_same_workspace_and_preserve_unconfirmed_posts() {
     let result = cli(&["run-due"]);
     assert!(!result.status.success());
     assert!(stderr(&result).contains("defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN"));
+    let log_path = cli(&["log-path"]);
+    assert!(log_path.status.success());
+    let log_path = String::from_utf8(log_path.stdout).unwrap();
+    let logs = fs::read_to_string(log_path.trim_end()).unwrap();
+    assert!(logs.contains("run-due encontrou 0 agendamento(s)"));
+    assert!(logs.contains("run-due encontrou 1 agendamento(s)"));
+    assert!(logs.contains("agendamento #42 ativado"));
+    assert!(logs.contains("defina LINKEDIN_ACCESS_TOKEN e LINKEDIN_AUTHOR_URN"));
     let status: String = conn
         .query_row("SELECT status FROM posts WHERE id = 42", [], |row| {
             row.get(0)

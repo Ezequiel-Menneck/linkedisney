@@ -466,16 +466,20 @@ impl PostApp {
             );
             return Ok(());
         };
-        match crate::db::schedule_post(id, dt) {
-            Ok(()) => super::toast_set(
-                &mut self.toast,
-                format!(
-                    "post #{id} agendado para {} (envio via run-due)",
-                    dt.with_timezone(&Local).format("%d/%m/%Y %H:%M")
-                ),
-            ),
-            Err(e) => super::toast_set(&mut self.toast, format!("{e}")),
-        }
+        let local = dt.with_timezone(&Local).format("%d/%m/%Y %H:%M %z");
+        let message = match crate::db::schedule_post(id, dt) {
+            Ok(()) => {
+                crate::log::info(&format!(
+                    "post #{id} agendado para {local}; envio via run-due"
+                ));
+                format!("post #{id} agendado para {local} · requer run-due")
+            }
+            Err(error) => {
+                crate::log::error(&format!("falha ao agendar post #{id}: {error:#}"));
+                error.to_string()
+            }
+        };
+        super::toast_set(&mut self.toast, message);
         self.reload()?;
         Ok(())
     }

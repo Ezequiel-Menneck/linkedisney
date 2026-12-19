@@ -39,7 +39,7 @@ pub(crate) fn replace_test_data_dir(next: Option<PathBuf>) -> Option<PathBuf> {
     TEST_DATA_DIR.with(|slot| slot.replace(next))
 }
 
-fn data_dir() -> Result<PathBuf> {
+pub(crate) fn data_dir() -> Result<PathBuf> {
     #[cfg(test)]
     if let Some(path) = TEST_DATA_DIR.with(|slot| slot.borrow().clone()) {
         return Ok(path);
@@ -703,7 +703,7 @@ fn publishing_recovery_metadata(
 /// atua sobre a tentativa dona do token; se ela já foi reconciliada ou
 /// substituída, não mexe no estado atual. Usado logo após a resposta, então não
 /// aplica o intervalo de reconciliação manual.
-pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
+pub fn release_publish(id: i64, token: &str, pause: bool) -> Result<PostStatus> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let previous = match tx.query_row(
@@ -729,9 +729,9 @@ pub fn release_publish(id: i64, token: &str) -> Result<PostStatus> {
     let changed = tx.execute(
         "UPDATE posts SET status = ?1, publish_previous_status = NULL,
                           publish_attempt_at = NULL, publish_attempt_token = NULL,
-                          updated_at = ?2
+                          schedule_active = CASE WHEN ?5 THEN 0 ELSE schedule_active END, updated_at = ?2
          WHERE id = ?3 AND status = 'publishing' AND publish_attempt_token = ?4",
-        params![previous.as_str(), Utc::now().to_rfc3339(), id, token],
+        params![previous.as_str(), Utc::now().to_rfc3339(), id, token, pause],
     )?;
     ensure!(
         changed > 0,
@@ -1456,7 +1456,7 @@ mod tests {
         schedule_post(id, Utc::now() + chrono::Duration::hours(1)).unwrap();
         let attempt = reserve_for_publish(id, None).unwrap().expect("reserva");
         assert_eq!(
-            release_publish(id, &attempt.token).unwrap(),
+            release_publish(id, &attempt.token, false).unwrap(),
             PostStatus::Scheduled
         );
 
@@ -1495,7 +1495,7 @@ mod tests {
         let next = reserve_for_publish(id, None)
             .unwrap()
             .expect("nova reserva");
-        assert!(release_publish(id, &attempt.token).is_err());
+        assert!(release_publish(id, &attempt.token, false).is_err());
         assert!(confirm_published(id, &next.token, "urn:li:share:new").is_ok());
         let post = get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Posted);
