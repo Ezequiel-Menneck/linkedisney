@@ -359,7 +359,7 @@ pub async fn chat(
 
     let client = reqwest::Client::new();
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim_end_matches('/'));
-    crate::log::debug(&format!("IA request -> {url} (model {})", cfg.ai_model));
+    crate::log::debug("IA: envio de pedido");
     let resp = client
         .post(&url)
         .timeout(std::time::Duration::from_secs(90))
@@ -367,17 +367,16 @@ pub async fn chat(
         .json(&req)
         .send()
         .await
-        .with_context(|| format!("request falhou: {url}"))?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        crate::log::error(&format!("IA resposta {status}: {body}"));
-        anyhow::bail!("API da IA respondeu {status}: {body}");
+        .map_err(|error| error.without_url())
+        .context("falha na requisição à IA")?;
+    if !resp.status().is_success() {
+        anyhow::bail!(crate::log::http_error("IA", &resp));
     }
-    let parsed: ChatResponse =
-        serde_json::from_str(&body).with_context(|| format!("resposta inválida da IA: {body}"))?;
+    let parsed: ChatResponse = resp
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("resposta inválida da IA"))?;
     let Some(choice) = parsed.choices.into_iter().next() else {
-        crate::log::error(&format!("IA respondeu vazio: {body}"));
         anyhow::bail!("a IA retornou resposta vazia (checar o log)");
     };
     if choice.message.content.trim().is_empty() {
