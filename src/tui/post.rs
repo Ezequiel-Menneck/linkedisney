@@ -13,21 +13,24 @@ use crate::models::{Post, PostStatus};
 use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Filter {
+pub(super) enum Filter {
     Ready = 0,
     Scheduled = 1,
     Posted = 2,
 }
 
-const FILTER_TABS: [&str; 3] = ["Rascunhos", "Agendados", "Postados"];
+const FILTER_TABS: [&str; 3] = ["Rascunhos", "Agenda", "Publicados"];
 
 pub struct PostApp {
     cfg: crate::models::Config,
     filter: Filter,
     posts: Vec<Post>,
     list: ListState,
-    status: String,
+    last_run: Option<DateTime<Utc>>,
+    pending: Option<(i64, std::thread::JoinHandle<Result<bool>>)>,
+    refreshed: std::time::Instant,
     scheduling: Option<String>,
+    schedule_target: Option<i64>,
     legacy_recovery_schedule: Option<i64>,
     confirming_action: Option<(i64, &'static str)>,
     detail: Option<Post>,
@@ -40,13 +43,20 @@ pub struct PostApp {
 
 impl PostApp {
     pub fn new() -> Result<Self> {
+        Self::with_filter(Filter::Ready)
+    }
+
+    pub(super) fn with_filter(filter: Filter) -> Result<Self> {
         let mut app = Self {
             cfg: crate::models::Config::from_env(),
-            filter: Filter::Ready,
+            filter,
             posts: vec![],
             list: ListState::default(),
-            status: String::new(),
+            last_run: None,
+            pending: None,
+            refreshed: std::time::Instant::now(),
             scheduling: None,
+            schedule_target: None,
             legacy_recovery_schedule: None,
             confirming_action: None,
             detail: None,
@@ -64,14 +74,24 @@ impl PostApp {
         let mut term = super::setup()?;
         let res = self.event_loop(&mut term);
         super::teardown(term);
-        res
+        res.map(|_| ())
     }
 
-    fn event_loop(
+    pub(super) fn event_loop(
         &mut self,
         term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
+    ) -> Result<Flow> {
         loop {
+            self.poll_publication()?;
+            if self.filter == Filter::Scheduled
+                && self.refreshed.elapsed().as_secs() >= 5
+                && self.scheduling.is_none()
+                && self.confirming_action.is_none()
+                && self.detail.is_none()
+                && self.editor.is_none()
+            {
+                self.reload()?;
+            }
             super::toast_active(&mut self.toast);
             let mut cursor_pos: Option<super::CursorPos> = None;
             term.draw(|f| {
@@ -83,7 +103,7 @@ impl PostApp {
             if let Some(Event::Key(k)) = super::poll_key(super::POLL_TICK)? {
                 match self.handle_event(k)? {
                     Flow::Continue => {}
-                    Flow::Back | Flow::Exit => return Ok(()),
+                    flow => return Ok(flow),
                 }
             } else {
                 self.blink = !self.blink;
@@ -93,6 +113,17 @@ impl PostApp {
 
     pub fn handle_event(&mut self, k: KeyEvent) -> Result<Flow> {
         if k.kind != KeyEventKind::Press {
+            return Ok(Flow::Continue);
+        }
+        if self.pending.is_some()
+            && (super::is_quit(&k)
+                || (matches!(k.code, KeyCode::Esc | KeyCode::Char('q'))
+                    && self.editor.is_none()
+                    && self.detail.is_none()
+                    && self.confirming_action.is_none()
+                    && self.scheduling.is_none()))
+        {
+            super::toast_set(&mut self.toast, "Aguarde a conclusão do envio para sair");
             return Ok(Flow::Continue);
         }
         if super::is_quit(&k) {
@@ -152,13 +183,14 @@ impl PostApp {
                     self.scheduling = None;
                     if let Some(id) = self.legacy_recovery_schedule.take() {
                         self.recover_legacy_schedule(id, &input)?;
-                    } else {
-                        self.do_schedule(&input)?;
+                    } else if let Some(id) = self.schedule_target.take() {
+                        self.do_schedule(id, &input)?;
                     }
                 }
                 KeyCode::Esc => {
                     self.scheduling = None;
                     self.legacy_recovery_schedule = None;
+                    self.schedule_target = None;
                 }
                 KeyCode::Backspace => {
                     dt_input.pop();
@@ -180,6 +212,24 @@ impl PostApp {
                         if from_detail {
                             self.detail = None; // conteúdo mudou de status; reabre na lista
                         }
+                    } else if action == "activate" || action == "published" {
+                        let result = if action == "activate" {
+                            crate::db::activate_schedule(id)
+                        } else {
+                            crate::db::reconcile_published(id, None)
+                        };
+                        match result {
+                            Ok(()) => {
+                                let message = if action == "activate" {
+                                    "agendamento ativado"
+                                } else {
+                                    "publicação confirmada localmente"
+                                };
+                                super::toast_set(&mut self.toast, format!("#{id} · {message}"));
+                            }
+                            Err(e) => super::toast_set(&mut self.toast, e.to_string()),
+                        }
+                        self.reload()?;
                     } else if action == "release" {
                         // Reconciliação: libera uma reserva abandonada usando o
                         // status anterior persistido no banco, sem republicar.
@@ -229,6 +279,23 @@ impl PostApp {
                 }
                 _ => self.confirming_action = None,
             }
+            return Ok(Flow::Continue);
+        }
+        let target = self
+            .detail
+            .as_ref()
+            .map(|p| p.id)
+            .or_else(|| self.selected_id());
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(id, _)| Some(*id) == target)
+            && matches!(
+                k.code,
+                KeyCode::Char('u' | 'v' | 'd' | 'e' | 's' | 'p' | 'a')
+            )
+        {
+            super::toast_set(&mut self.toast, "Envio em andamento");
             return Ok(Flow::Continue);
         }
         if self.detail.is_some() {
@@ -347,6 +414,7 @@ impl PostApp {
             KeyCode::Char('s') => {
                 if let Some(p) = self.selected_post() {
                     if p.status.is_open() {
+                        self.schedule_target = Some(p.id);
                         self.scheduling = Some(String::new());
                     } else {
                         super::toast_set(
@@ -364,6 +432,22 @@ impl PostApp {
                     } else {
                         super::toast_set(&mut self.toast, "post publicado não pode ser editado");
                     }
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(p) = self
+                    .selected_post()
+                    .filter(|p| p.status == PostStatus::Scheduled && !p.schedule_active)
+                {
+                    self.confirming_action = Some((p.id, "activate"));
+                }
+            }
+            KeyCode::Char('v') => {
+                if let Some(p) = self
+                    .selected_post()
+                    .filter(|p| p.status == PostStatus::Publishing)
+                {
+                    self.confirming_action = Some((p.id, "published"));
                 }
             }
             KeyCode::Char('d') => {
@@ -418,14 +502,25 @@ impl PostApp {
             // Publicações com resultado incerto ficam visíveis aqui para o
             // usuário perceber que o post está reservado (não some da TUI).
             Filter::Ready => &[PostStatus::Draft, PostStatus::Publishing],
-            Filter::Scheduled => &[PostStatus::Scheduled],
+            Filter::Scheduled => &[PostStatus::Scheduled, PostStatus::Publishing],
             Filter::Posted => &[PostStatus::Posted],
         };
+        let selected = self.selected_id();
         self.posts = crate::db::list_posts(statuses)?;
+        if self.filter == Filter::Scheduled {
+            self.last_run = crate::db::last_scheduler_run()?;
+            self.posts
+                .sort_by_key(|p| (p.status != PostStatus::Publishing, p.scheduled_at, p.id));
+        }
+        self.refreshed = std::time::Instant::now();
         if self.posts.is_empty() {
             self.list.select(None);
         } else {
-            let i = self.list.selected().unwrap_or(0).min(self.posts.len() - 1);
+            let i = self
+                .posts
+                .iter()
+                .position(|p| Some(p.id) == selected)
+                .unwrap_or_else(|| self.list.selected().unwrap_or(0).min(self.posts.len() - 1));
             self.list.select(Some(i));
         }
         Ok(())
@@ -441,9 +536,46 @@ impl PostApp {
     fn publish(
         &mut self,
         id: i64,
-        send: impl FnOnce(&str) -> Result<String, crate::linkedin::PublishError>,
+        send: impl FnOnce(&str) -> Result<String, crate::linkedin::PublishError> + Send + 'static,
     ) -> Result<()> {
-        let message = match crate::publishing::publish(id, None, send) {
+        if self.pending.is_some() {
+            super::toast_set(&mut self.toast, "Aguarde a conclusão do envio atual");
+            return Ok(());
+        }
+        #[cfg(test)]
+        let dir = crate::db::data_dir()?;
+        let worker = std::thread::Builder::new()
+            .name("publicar".into())
+            .spawn(move || {
+                #[cfg(test)]
+                crate::db::replace_test_data_dir(Some(dir));
+                crate::publishing::publish(id, None, send)
+            })?;
+        self.pending = Some((id, worker));
+        Ok(())
+    }
+
+    fn poll_publication(&mut self) -> Result<()> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
+            self.finish_publication()?;
+        }
+        Ok(())
+    }
+
+    fn finish_publication(&mut self) -> Result<()> {
+        let Some((id, worker)) = self.pending.take() else {
+            return Ok(());
+        };
+        let result = worker.join().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Envio #{id} interrompido. Confira o LinkedIn antes de conciliar"
+            ))
+        });
+        let message = match result {
             Ok(true) => format!("post #{id} publicado!"),
             Ok(false) => "post indisponível para publicação".into(),
             Err(error) => {
@@ -455,10 +587,7 @@ impl PostApp {
         self.reload()
     }
 
-    fn do_schedule(&mut self, input: &str) -> Result<()> {
-        let Some(id) = self.selected_id() else {
-            return Ok(());
-        };
+    fn do_schedule(&mut self, id: i64, input: &str) -> Result<()> {
         let Some(dt) = parse_schedule_input(input) else {
             super::toast_set(
                 &mut self.toast,
@@ -512,7 +641,13 @@ impl PostApp {
         let area = f.area();
         let chunks = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(if self.filter == Filter::Scheduled {
+                2
+            } else {
+                0
+            }),
             Constraint::Min(1),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .split(area);
@@ -543,6 +678,10 @@ impl PostApp {
                     .take(56)
                     .collect::<String>();
                 let status_tag = match p.status {
+                    _ if self.pending.as_ref().is_some_and(|(id, _)| *id == p.id) => {
+                        Span::styled("[enviando…]", Style::default().fg(THEME))
+                    }
+
                     PostStatus::Scheduled => Span::styled(
                         if p.schedule_active {
                             "[agendada]"
@@ -556,7 +695,7 @@ impl PostApp {
                         Style::default().fg(super::ACCENT),
                     ),
                     PostStatus::Publishing => {
-                        Span::styled(format!("{:<9}", "[publicando]"), Style::default().fg(FOCUS))
+                        Span::styled("[conferir]", Style::default().fg(FOCUS))
                     }
                     PostStatus::Draft => {
                         Span::styled(format!("{:<9}", "[rascunho]"), Style::default().fg(FOCUS))
@@ -583,19 +722,55 @@ impl PostApp {
                         .title(format!(" {title} ")),
                 )
                 .highlight_style(Style::default().bg(THEME).fg(Color::Black)),
-            chunks[1],
+            chunks[2],
             &mut self.list,
         );
-        let status = if self.status.is_empty() {
-            list_help(self.filter)
-        } else {
-            format!("{}  |  Tab: filtro · Esc: sair", self.status)
-        };
-        if let Some(post) = &self.detail {
-            f.render_widget(Paragraph::new(detail_help(post.status)), chunks[2]);
-        } else {
-            f.render_widget(Paragraph::new(status), chunks[2]);
+        if self.filter == Filter::Scheduled {
+            let last = self
+                .last_run
+                .map(|dt| dt.with_timezone(&Local).format("%d/%m %H:%M").to_string())
+                .unwrap_or_else(|| "sem registro".into());
+            let now = Utc::now();
+            let due = self
+                .posts
+                .iter()
+                .filter(|p| {
+                    p.status == PostStatus::Scheduled
+                        && p.schedule_active
+                        && p.scheduled_at.is_some_and(|at| at <= now)
+                })
+                .count();
+            f.render_widget(
+                Paragraph::new(format!(
+                    "Último início de run-due · {last}\n{due} envio(s) ativo(s) vencido(s)"
+                )),
+                chunks[1],
+            );
         }
+        let selected = self.list.selected().and_then(|i| self.posts.get(i));
+        let hint = if let Some((id, _)) = &self.pending {
+            format!("Enviando #{id}…")
+        } else {
+            match selected {
+                Some(p) if p.status == PostStatus::Publishing => {
+                    "Confira no LinkedIn · V confirmar publicado · U recuperar".into()
+                }
+                Some(p) if p.status == PostStatus::Scheduled && !p.schedule_active => {
+                    "Só local · A ativar agendamento".into()
+                }
+                _ => String::new(),
+            }
+        };
+        f.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(THEME)),
+            chunks[3],
+        );
+        let help = self
+            .detail
+            .as_ref()
+            .map(|p| detail_help(p.status))
+            .unwrap_or_else(|| list_help(self.filter));
+        f.render_widget(Paragraph::new(help), chunks[4]);
 
         if let Some(post) = self.detail.clone() {
             self.render_detail(f, &post);
@@ -637,6 +812,12 @@ impl PostApp {
             let msg = match *action {
                 "post" => format!(
                     "# publicar o post #{id} no LinkedIn agora? (Enter: sim · qualquer: não)"
+                ),
+                "activate" => format!(
+                    "Ativar agendamento #{id}? Se já venceu, o próximo run-due poderá enviar. Enter confirma."
+                ),
+                "published" => format!(
+                    "Você confirmou a publicação de #{id} no LinkedIn e o envio anterior terminou? Enter marca como publicado localmente."
                 ),
                 "release" => format!(
                     "# #{id}: se já publicado, use reconcile-published {id}. Libere só após verificar o LinkedIn e encerrar o envio anterior. Enter: restaurar · D/S: destino legado"
@@ -1071,14 +1252,19 @@ mod tests {
         // outra instância reserva o post antes desta confirmar
         assert!(db::reserve_for_publish(id, None).unwrap().is_some());
 
-        let mut called = false;
-        app.publish(id, |_| {
-            called = true;
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = called.clone();
+        app.publish(id, move |_| {
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok("urn:li:share:dup".into())
         })
         .unwrap();
 
-        assert!(!called, "não deve chamar a API quando a reserva falhou");
+        app.finish_publication().unwrap();
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "não deve chamar a API quando a reserva falhou"
+        );
         assert_eq!(
             db::get_post(id).unwrap().unwrap().status,
             PostStatus::Publishing
@@ -1126,6 +1312,57 @@ mod tests {
     }
 
     #[test]
+    fn pending_send_allows_navigation_and_keeps_reservation_until_done() {
+        let _db = TestDb::new("post_background");
+        let id = db::insert_post("Publicar").unwrap();
+        let mut app = PostApp::new().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        app.publish(id, move |_| {
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok("urn:li:share:accepted".into())
+        })
+        .unwrap();
+        assert!(matches!(
+            app.handle_event(key(KeyCode::Esc)).unwrap(),
+            Flow::Continue
+        ));
+        app.handle_event(key(KeyCode::Right)).unwrap();
+        assert!(app.filter == Filter::Scheduled);
+        app.poll_publication().unwrap();
+        assert!(app.pending.is_some());
+        release.send(()).unwrap();
+        app.finish_publication().unwrap();
+        assert_eq!(
+            db::get_post(id).unwrap().unwrap().status,
+            PostStatus::Posted
+        );
+        assert!(matches!(
+            app.handle_event(key(KeyCode::Esc)).unwrap(),
+            Flow::Back
+        ));
+    }
+
+    #[test]
+    fn agenda_reads_runner_and_requires_confirmation_to_activate() {
+        let _db = TestDb::new("agenda_health");
+        let id = db::insert_post("Agendado").unwrap();
+        db::schedule_post(id, Utc::now() + chrono::Duration::days(1)).unwrap();
+        db::connect()
+            .unwrap()
+            .execute("UPDATE posts SET schedule_active=0 WHERE id=?1", [id])
+            .unwrap();
+        let mut app = PostApp::with_filter(Filter::Scheduled).unwrap();
+        assert!(app.last_run.is_none());
+        db::record_scheduler_run(Utc::now()).unwrap();
+        app.handle_event(key(KeyCode::Char('a'))).unwrap();
+        assert!(!db::get_post(id).unwrap().unwrap().schedule_active);
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        assert!(db::get_post(id).unwrap().unwrap().schedule_active);
+        assert!(app.last_run.is_some());
+    }
+
+    #[test]
     fn definitive_api_failure_restores_previous_status() {
         let _db = TestDb::new("post_definitive");
 
@@ -1137,6 +1374,7 @@ mod tests {
             Err(crate::linkedin::PublishError::definitive("rejeitado"))
         })
         .unwrap();
+        app.finish_publication().unwrap();
 
         let post = db::get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Scheduled);
@@ -1157,6 +1395,7 @@ mod tests {
             Ok("urn:li:share:1".into())
         })
         .unwrap();
+        app.finish_publication().unwrap();
 
         assert!(
             app.toast
