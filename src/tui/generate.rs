@@ -68,13 +68,13 @@ impl GenerateApp {
         let mut term = super::setup()?;
         let res = self.event_loop(&mut term);
         super::teardown(term);
-        res
+        res.map(|_| ())
     }
 
-    fn event_loop(
+    pub(super) fn event_loop(
         &mut self,
         term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
+    ) -> Result<Flow> {
         loop {
             super::toast_active(&mut self.toast);
             self.poll_ai_response();
@@ -88,7 +88,7 @@ impl GenerateApp {
             if let Some(Event::Key(k)) = super::poll_key(super::POLL_TICK)? {
                 match self.handle_event(k)? {
                     Flow::Continue => {}
-                    Flow::Back | Flow::Exit => return Ok(()),
+                    flow => return Ok(flow),
                 }
             } else {
                 self.blink = !self.blink;
@@ -208,7 +208,7 @@ impl GenerateApp {
         self.history.len() != self.saved_len || !self.input.is_empty()
     }
 
-    fn open_post(&mut self, post: Post) {
+    pub(super) fn open_post(&mut self, post: Post) {
         self.history = vec![("assistant".into(), post.content)];
         self.saved_len = self.history.len();
         self.input.clear();

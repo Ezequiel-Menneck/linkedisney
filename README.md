@@ -21,7 +21,7 @@ Use `linkedisney` se o executável estiver no `PATH`. Na raiz do projeto, você 
 
 | Comando | O que faz |
 | --- | --- |
-| `linkedisney` | Abre o menu da interface de terminal. |
+| `linkedisney` | Abre a tela Hoje, com rascunhos recentes e o próximo envio ativo. |
 | `linkedisney configure` | Abre a configuração do perfil editorial e da Base de fatos e preferências. Também mostra a configuração de IA e LinkedIn em uso. |
 | `linkedisney generate` | Abre a conversa com a IA para criar e revisar posts. Use **Enter** para enviar o pedido, **Ctrl+F** para salvar como rascunho e **Ctrl+O** para abrir um post salvo. |
 | `linkedisney post` | Abre a lista de posts para revisar, editar, excluir, agendar ou publicar manualmente. Use **S** para agendar e **P** para publicar mediante confirmação. |
@@ -32,6 +32,14 @@ Use `linkedisney` se o executável estiver no `PATH`. Na raiz do projeto, você 
 | `linkedisney log-path` | Mostra o caminho absoluto do log usado pelo app. |
 | `linkedisney --help` ou `linkedisney help` | Lista os comandos e as opções. Use `linkedisney login --help` ou `linkedisney help login` para ver a ajuda de um comando específico. |
 | `linkedisney --version` | Mostra a versão do executável. |
+
+### Tela Hoje
+
+Use **↑/↓** para selecionar um dos oito rascunhos mais recentes e **Enter** para continuar a conversa a partir do texto salvo. Em terminais largos, a prévia acompanha a seleção. **N** começa um post. Os atalhos **2** (rascunhos), **3** (agenda), **4** (publicados) e **5** (perfil e conexões) abrem as telas de trabalho. **?** mostra a ajuda.
+
+A agenda mostra o último início registrado de `run-due` no workspace e quantos envios ativos estão vencidos. A lista se atualiza enquanto aberta. Selecione um agendamento só local e pressione **A** para ativá-lo mediante confirmação. Para um envio reservado, confira primeiro o LinkedIn e aguarde o término da tentativa. **V** confirma localmente uma publicação já verificada e **U** permite recuperar uma reserva abandonada.
+
+A publicação manual roda em segundo plano. Você pode percorrer a lista e as abas durante o envio. A tela aguarda o resultado antes de permitir a saída.
 
 ### Opções globais
 
