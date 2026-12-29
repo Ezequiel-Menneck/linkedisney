@@ -77,7 +77,7 @@ fn run(cli: Cli) -> Result<()> {
         load_env(Path::new(".env"), false)?;
     }
     match cli.command {
-        None => tui::hub::HubApp::new().run(),
+        None => tui::hub::HubApp::new()?.run(),
         Some(Commands::Configure) => tui::ConfigureApp::new()?.run(),
         Some(Commands::Generate) => tui::GenerateApp::new()?.run(),
         Some(Commands::Post) => tui::PostApp::new()?.run(),
@@ -131,6 +131,7 @@ fn do_login() -> Result<()> {
 fn run_due() -> Result<()> {
     let cfg = models::Config::from_env();
     let now = chrono::Utc::now();
+    db::record_scheduler_run(now)?;
     log::info("run-due iniciado");
     let ids = db::due_post_ids(now)?;
     log::info(&format!(
