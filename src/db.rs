@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::models::{FACT, Fact, PREF, Post, PostStatus, Profile};
 
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
     match workspace {
@@ -180,6 +180,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 fingerprint BLOB PRIMARY KEY NOT NULL,
                 expires_at INTEGER NOT NULL
             );",
+        )?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scheduler_run (
+            id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL
+        );",
         )?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
@@ -518,6 +525,53 @@ pub fn activate_schedule(id: i64) -> Result<()> {
         "post #{id} não tem agendamento válido para ativar"
     );
     Ok(())
+}
+
+pub fn record_scheduler_run(now: DateTime<Utc>) -> Result<()> {
+    connect()?.execute(
+        "INSERT INTO scheduler_run VALUES (1, ?1) ON CONFLICT(id) DO UPDATE
+         SET started_at = MAX(started_at, excluded.started_at)",
+        [now.timestamp()],
+    )?;
+    Ok(())
+}
+
+pub fn last_scheduler_run() -> Result<Option<DateTime<Utc>>> {
+    let timestamp: Option<i64> = connect()?
+        .query_row(
+            "SELECT started_at FROM scheduler_run WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(timestamp.and_then(|ts| DateTime::from_timestamp(ts, 0)))
+}
+
+pub fn recent_drafts() -> Result<Vec<Post>> {
+    let conn = connect()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {POST_COLS} FROM posts WHERE status = 'draft' ORDER BY updated_at DESC, id DESC LIMIT 8"
+    ))?;
+    Ok(stmt
+        .query_map([], row_to_post)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn dashboard_counts() -> Result<(usize, usize, usize)> {
+    Ok(connect()?.query_row(
+        "SELECT count(*) FILTER (WHERE status='draft'), count(*) FILTER (WHERE status='scheduled'),
+                count(*) FILTER (WHERE status='publishing') FROM posts",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?)
+}
+
+pub fn next_scheduled_post(now: DateTime<Utc>) -> Result<Option<Post>> {
+    Ok(connect()?.query_row(
+        &format!("SELECT {POST_COLS} FROM posts WHERE status = 'scheduled' AND schedule_active = 1
+            AND julianday(scheduled_at) >= julianday(?1) ORDER BY julianday(scheduled_at), id LIMIT 1"),
+        [now.to_rfc3339()], row_to_post,
+    ).optional()?)
 }
 
 pub fn due_post_ids(now: DateTime<Utc>) -> Result<Vec<i64>> {

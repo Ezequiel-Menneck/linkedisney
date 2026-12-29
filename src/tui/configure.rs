@@ -84,11 +84,12 @@ impl ConfigureApp {
         Ok(())
     }
 
-    fn event_loop(
+    pub(super) fn event_loop(
         &mut self,
         term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<()> {
+    ) -> Result<Flow> {
         loop {
+            super::toast_active(&mut self.toast);
             let mut cursor_pos: Option<super::CursorPos> = None;
             term.draw(|f| {
                 cursor_pos = self.render(f);
@@ -99,7 +100,7 @@ impl ConfigureApp {
             if let Some(Event::Key(k)) = super::poll_key(super::POLL_TICK)? {
                 match self.handle_event(k)? {
                     Flow::Continue => {}
-                    Flow::Back | Flow::Exit => return Ok(()),
+                    flow => return Ok(flow),
                 }
             } else {
                 self.blink = !self.blink;

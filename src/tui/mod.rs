@@ -67,16 +67,6 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-pub fn title_style(selected: bool) -> Style {
-    if selected {
-        Style::default().fg(THEME).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(Color::Reset)
-            .add_modifier(Modifier::DIM)
-    }
-}
-
 pub fn help_line(pairs: &[(&str, &str)]) -> String {
     pairs
         .iter()
@@ -291,10 +281,6 @@ pub fn toast_render(t: &ToastState, f: &mut ratatui::Frame) {
 #[allow(dead_code)]
 pub fn _keep_mpsc(t: mpsc::Sender<()>) {
     drop(t);
-}
-
-pub fn next_key() -> std::io::Result<Event> {
-    event::read()
 }
 
 /// Poll com duração fixa (para o loop poder "tickar" o blink do cursor).
