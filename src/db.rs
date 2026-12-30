@@ -7,10 +7,10 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::models::{FACT, Fact, PREF, Post, PostStatus, Profile};
+use crate::models::{DraftContext, FACT, Fact, PREF, Post, PostStatus, Profile, VOICE_EXAMPLE};
 
 static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 fn storage_path(workspace: Option<&Path>) -> Result<PathBuf> {
     match workspace {
@@ -50,6 +50,7 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
         .context("diretório de dados não definido")
 }
 
+#[cfg(test)]
 pub fn db_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("linkedisney.db"))
 }
@@ -188,8 +189,11 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             id INTEGER PRIMARY KEY CHECK (id = 1), started_at INTEGER NOT NULL
         );",
         )?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    if version < 5 {
+        tx.execute_batch("ALTER TABLE posts ADD COLUMN draft_context TEXT;")?;
+    }
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -435,14 +439,60 @@ fn parse_ts(s: String) -> Result<DateTime<Utc>, chrono::ParseError> {
     DateTime::parse_from_rfc3339(&s).map(|d| d.with_timezone(&Utc))
 }
 
+#[cfg(test)]
 pub fn insert_post(content: &str) -> Result<i64> {
     let conn = connect()?;
+    insert_draft(&conn, content, None)
+}
+
+fn insert_draft(conn: &Connection, content: &str, context: Option<&str>) -> Result<i64> {
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO posts (content, status, created_at, updated_at) VALUES (?1, 'draft', ?2, ?2)",
-        params![content, now],
+        "INSERT INTO posts (content, status, created_at, updated_at, draft_context)
+         VALUES (?1, 'draft', ?2, ?2, ?3)",
+        params![content, now, context],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+pub fn load_draft_context(id: i64) -> Result<Option<DraftContext>> {
+    let context: Option<String> = connect()?
+        .query_row(
+            "SELECT draft_context FROM posts WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    context
+        .map(|json| serde_json::from_str(&json).context("contexto do rascunho inválido"))
+        .transpose()
+}
+
+pub fn save_generated_post(
+    content: &str,
+    context: &DraftContext,
+    target: Option<(i64, PostStatus)>,
+) -> Result<i64> {
+    let conn = connect()?;
+    let context = serde_json::to_string(context)?;
+    let Some((id, status)) = target else {
+        return insert_draft(&conn, content, Some(&context));
+    };
+    ensure!(status.is_open(), "status inválido para salvar uma revisão");
+    let changed = conn.execute(
+        "UPDATE posts SET content = ?1, draft_context = ?2, updated_at = ?3
+         WHERE id = ?4 AND status = ?5",
+        params![
+            content,
+            context,
+            Utc::now().to_rfc3339(),
+            id,
+            status.as_str()
+        ],
+    )?;
+    ensure!(changed == 1, "post #{id} mudou de status ou foi excluído");
+    Ok(id)
 }
 
 pub fn list_posts(statuses: &[PostStatus]) -> Result<Vec<Post>> {
@@ -975,6 +1025,7 @@ fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
 pub fn insert_fact(kind: &str, content: &str, topics: &str) -> Result<i64> {
     let kind = match kind {
         PREF => PREF,
+        VOICE_EXAMPLE => VOICE_EXAMPLE,
         _ => FACT,
     };
     let conn = connect()?;
@@ -988,8 +1039,16 @@ pub fn insert_fact(kind: &str, content: &str, topics: &str) -> Result<i64> {
 }
 
 pub fn list_facts() -> Result<Vec<Fact>> {
+    query_facts("id ASC")
+}
+
+pub fn list_facts_by_recency() -> Result<Vec<Fact>> {
+    query_facts("updated_at DESC, id DESC")
+}
+
+fn query_facts(order: &str) -> Result<Vec<Fact>> {
     let conn = connect()?;
-    let mut stmt = conn.prepare(&format!("SELECT {FACT_COLS} FROM facts ORDER BY id ASC"))?;
+    let mut stmt = conn.prepare(&format!("SELECT {FACT_COLS} FROM facts ORDER BY {order}"))?;
     let facts = stmt
         .query_map([], row_to_fact)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -998,10 +1057,11 @@ pub fn list_facts() -> Result<Vec<Fact>> {
 
 pub fn update_fact(id: i64, content: &str, topics: &str) -> Result<()> {
     let conn = connect()?;
-    conn.execute(
+    let changed = conn.execute(
         "UPDATE facts SET content = ?1, topics = ?2, updated_at = ?3 WHERE id = ?4",
         params![content, topics, Utc::now().to_rfc3339(), id],
     )?;
+    ensure!(changed == 1, "registro #{id} foi excluído");
     Ok(())
 }
 
@@ -1096,7 +1156,9 @@ mod tests {
         let due = Utc::now() - chrono::TimeDelta::hours(1);
         let conn = connect().unwrap();
         conn.execute_batch(
-            "ALTER TABLE posts DROP COLUMN schedule_active; PRAGMA user_version = 1;",
+            "ALTER TABLE posts DROP COLUMN schedule_active;
+             ALTER TABLE posts DROP COLUMN draft_context;
+             PRAGMA user_version = 1;",
         )
         .unwrap();
         conn.execute(

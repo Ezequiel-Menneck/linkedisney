@@ -53,7 +53,7 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Profile {
     pub name: String,
     pub role: String,
@@ -77,11 +77,34 @@ pub struct Profile {
     pub goals: String,
 }
 
+impl Profile {
+    pub fn has_editorial_context(&self) -> bool {
+        [
+            &self.role,
+            &self.bio,
+            &self.industry,
+            &self.audience,
+            &self.topics,
+            &self.tone,
+            &self.voice_prefs,
+            &self.goals,
+        ]
+        .iter()
+        .any(|value| !value.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DraftContext {
+    pub briefing: String,
+    pub fact_ids: Vec<i64>,
+}
+
 /// Registro da base de conhecimento pessoal (sempre fornecido pelo usuário).
 #[derive(Debug, Clone)]
 pub struct Fact {
     pub id: i64,
-    /// "fact" (matéria-prima factual) ou "preference" (feedback/preferência editorial).
+    /// Fato, preferência editorial ou referência de voz.
     pub kind: String,
     pub content: String,
     /// Temas associados, separados por vírgula.
@@ -90,10 +113,19 @@ pub struct Fact {
 
 pub const FACT: &str = "fact";
 pub const PREF: &str = "preference";
+pub const VOICE_EXAMPLE: &str = "voice_example";
 
 impl Fact {
     pub fn is_preference(&self) -> bool {
         self.kind == PREF
+    }
+
+    pub fn is_voice_example(&self) -> bool {
+        self.kind == VOICE_EXAMPLE
+    }
+
+    pub fn is_factual(&self) -> bool {
+        !self.is_preference() && !self.is_voice_example()
     }
 }
 

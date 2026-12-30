@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -9,9 +9,10 @@ use ratatui::{
 
 use crate::{
     db,
-    models::{Config, FACT, Fact, PREF, Profile},
+    models::{Config, FACT, Fact, PREF, Profile, VOICE_EXAMPLE},
 };
 
+use super::editor::{TextEditor, render_editor};
 use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 const TABS: [&str; 4] = ["Perfil", "IA", "LinkedIn", "Base"];
@@ -29,47 +30,79 @@ const PROFILE_FIELDS: [&str; 10] = [
     "objetivos",
 ];
 
+const PROFILE_HINTS: [&str; 10] = [
+    "Nome exibido no terminal.",
+    "Ex.: engenheira de software em uma equipe de plataforma.",
+    "Ex.: mantenho serviços distribuídos e ajudo times a adotar Rust.",
+    "Ex.: fintech.",
+    "Ex.: devs plenos que mantêm APIs em produção.",
+    "Ex.: Rust, observabilidade e incidentes em produção.",
+    "Ex.: direto, didático e informal.",
+    "Ex.: português brasileiro.",
+    "Ex.: frases curtas, exemplos concretos, emoji só quando couber.",
+    "Ex.: compartilhar aprendizados técnicos e ampliar a rede na área.",
+];
+
 const AI_FIELDS: [&str; 2] = ["base url", "modelo"];
 
 const LI_FIELDS: [&str; 1] = ["author urn"];
 
+struct FactEdit {
+    index: Option<usize>,
+    kind: String,
+    content: TextEditor,
+    topics: TextEditor,
+    editing_topics: bool,
+}
+
+impl FactEdit {
+    fn active(&mut self) -> &mut TextEditor {
+        if self.editing_topics {
+            &mut self.topics
+        } else {
+            &mut self.content
+        }
+    }
+}
+
 pub struct ConfigureApp {
     profile: Profile,
+    saved_profile: Profile,
     cfg: Config,
     tab: usize,
     field: usize,
     first_field: usize,
     field_scroll: TextScroll,
-    editing: bool,
+    profile_edit: Option<TextEditor>,
+    edit_scroll: TextScroll,
     /// aba Base: registros de conhecimento + estado de edição/lista
     facts: Vec<Fact>,
     fact_sel: usize,
     base_scroll: TextScroll,
     reveal_fact: bool,
-    fact_edit: Option<(usize, bool)>, // (índice, editando temas?)
-    fact_new: bool,
-    status: String,
+    fact_edit: Option<FactEdit>,
     pub(super) toast: super::ToastState,
     pub(super) blink: bool,
 }
 
 impl ConfigureApp {
     pub fn new() -> Result<Self> {
+        let profile = db::load_profile()?;
         Ok(Self {
-            profile: db::load_profile()?,
+            saved_profile: profile.clone(),
+            profile,
             cfg: Config::from_env(),
             tab: 0,
             field: 0,
             first_field: 0,
             field_scroll: TextScroll::default(),
-            editing: false,
+            profile_edit: None,
+            edit_scroll: TextScroll::default(),
             facts: db::list_facts()?,
             fact_sel: 0,
             base_scroll: TextScroll::default(),
             reveal_fact: true,
             fact_edit: None,
-            fact_new: false,
-            status: String::new(),
             toast: None,
             blink: true,
         })
@@ -80,30 +113,34 @@ impl ConfigureApp {
         let res = self.event_loop(&mut term);
         super::teardown(term);
         res?;
-        println!("salvo em {}", db::db_path()?.display());
         Ok(())
     }
 
-    pub(super) fn event_loop(
-        &mut self,
-        term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<Flow> {
+    pub(super) fn event_loop(&mut self, term: &mut super::Term) -> Result<Flow> {
+        super::with_bracketed_paste(term, |term| self.run_events(term))
+    }
+
+    fn run_events(&mut self, term: &mut super::Term) -> Result<Flow> {
         loop {
             super::toast_active(&mut self.toast);
-            let mut cursor_pos: Option<super::CursorPos> = None;
             term.draw(|f| {
-                cursor_pos = self.render(f);
+                self.render(f);
                 super::toast_render(&self.toast, f);
             })?;
-            let _ = cursor_pos;
             term.hide_cursor()?;
-            if let Some(Event::Key(k)) = super::poll_key(super::POLL_TICK)? {
-                match self.handle_event(k)? {
+            match super::poll_key(super::POLL_TICK)? {
+                Some(Event::Key(k)) => match self.handle_event(k)? {
                     Flow::Continue => {}
                     flow => return Ok(flow),
+                },
+                Some(Event::Paste(text)) => {
+                    if let Some(editor) = &mut self.profile_edit {
+                        editor.insert(&text);
+                    } else if let Some(edit) = &mut self.fact_edit {
+                        edit.active().insert(&text);
+                    }
                 }
-            } else {
-                self.blink = !self.blink;
+                _ => self.blink = !self.blink,
             }
         }
     }
@@ -113,44 +150,30 @@ impl ConfigureApp {
             return Ok(Flow::Continue);
         }
         if super::is_quit(&k) {
-            self.save()?;
-            return Ok(Flow::Exit);
+            return Ok(self.leave(Flow::Exit));
         }
         let n_fields = self.fields_len();
-        if self.editing {
-            if self.field_scroll.handle(k.code) {
-                return Ok(Flow::Continue);
-            }
+        if let Some(editor) = &mut self.profile_edit {
             match k.code {
-                KeyCode::Esc => {
-                    self.editing = false;
-                    self.field_scroll = TextScroll::default();
+                KeyCode::Esc => self.profile_edit = None,
+                KeyCode::Enter
+                    if k.modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                {
+                    editor.insert("\n");
                 }
                 KeyCode::Enter => {
-                    self.editing = false;
+                    self.apply_profile_edit();
                     self.field = (self.field + 1) % n_fields;
                     self.field_scroll = TextScroll::default();
                 }
-                KeyCode::Backspace => {
-                    self.value_mut().pop();
-                    self.field_scroll.follow_end();
+                KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.apply_profile_edit();
+                    self.save_with_feedback();
                 }
-                KeyCode::Char(c)
-                    if !k
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                {
-                    self.value_mut().push(c);
-                    self.field_scroll.follow_end();
+                _ => {
+                    editor.handle(k);
                 }
-                KeyCode::Char('s')
-                    if k.modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                {
-                    self.save()?;
-                    super::toast_set(&mut self.toast, "salvo!");
-                }
-                _ => {}
             }
             return Ok(Flow::Continue);
         }
@@ -167,19 +190,17 @@ impl ConfigureApp {
         let previous_field = (self.tab, self.field);
         match k.code {
             KeyCode::Char('q') | KeyCode::Esc => {
-                self.save()?;
-                return Ok(Flow::Back);
+                return Ok(self.leave(Flow::Back));
             }
             KeyCode::Char('s')
                 if k.modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL) =>
             {
-                self.save()?;
-                super::toast_set(&mut self.toast, "salvo!");
+                self.save_with_feedback();
             }
             KeyCode::Enter if self.tab == 0 => {
-                self.editing = true;
-                self.field_scroll.follow_end();
+                self.profile_edit = Some(TextEditor::new(self.value(self.field).to_owned()));
+                self.edit_scroll = TextScroll::default();
             }
             KeyCode::Tab | KeyCode::Right => {
                 self.tab = (self.tab + 1) % TABS.len();
@@ -199,104 +220,66 @@ impl ConfigureApp {
         Ok(Flow::Continue)
     }
 
-    /// Aba Base: navega lista de registros, adiciona/edita/exclui fatos e preferências.
     fn handle_base(&mut self, k: KeyEvent) -> Result<Flow> {
-        let reading = matches!(
-            k.code,
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
-        );
-        if (reading || self.fact_edit.is_some()) && self.base_scroll.handle(k.code) {
-            self.reveal_fact = false;
+        self.reveal_fact = true;
+        if let Some(edit) = &mut self.fact_edit {
+            match k.code {
+                KeyCode::Esc => self.fact_edit = None,
+                KeyCode::Tab => {
+                    edit.editing_topics = !edit.editing_topics;
+                    self.edit_scroll = TextScroll::default();
+                }
+                KeyCode::Enter
+                    if k.modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                {
+                    edit.active().insert("\n");
+                }
+                KeyCode::Enter => self.commit_fact(),
+                _ => {
+                    edit.active().handle(k);
+                }
+            }
             return Ok(Flow::Continue);
         }
-        self.reveal_fact = true;
-        if let Some((idx, topics_mode)) = self.fact_edit {
-            let fact = match self.facts.get_mut(idx) {
-                Some(f) => f,
-                None => {
-                    self.fact_edit = None;
-                    return Ok(Flow::Continue);
-                }
-            };
-            let target = if topics_mode {
-                &mut fact.topics
-            } else {
-                &mut fact.content
-            };
-            match k.code {
-                KeyCode::Esc => {
-                    if self.fact_new {
-                        self.facts.remove(idx);
-                        self.fact_sel = self.fact_sel.min(self.facts.len().saturating_sub(1));
-                        self.fact_new = false;
-                    }
-                    self.fact_edit = None;
-                }
-                KeyCode::Enter => {
-                    let fact = self.facts[idx].clone();
-                    if self.fact_new {
-                        let id = db::insert_fact(&fact.kind, &fact.content, &fact.topics)?;
-                        self.facts[idx].id = id;
-                        self.fact_new = false;
-                        super::toast_set(&mut self.toast, "registro adicionado à base");
-                    } else {
-                        db::update_fact(fact.id, &fact.content, &fact.topics)?;
-                        super::toast_set(&mut self.toast, "registro da base atualizado");
-                    }
-                    self.fact_edit = None;
-                }
-                KeyCode::Backspace => {
-                    target.pop();
-                }
-                KeyCode::Char(c)
-                    if !k
-                        .modifiers
-                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
-                {
-                    target.push(c);
-                }
-                _ => {}
-            }
+        if matches!(
+            k.code,
+            KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+        ) {
+            self.base_scroll.handle(k.code);
+            self.reveal_fact = false;
             return Ok(Flow::Continue);
         }
         let n = self.facts.len();
         match k.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.save()?;
-                return Ok(Flow::Back);
+            KeyCode::Char('q') | KeyCode::Esc => return Ok(self.leave(Flow::Back)),
+            KeyCode::Char('s') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.save_with_feedback()
             }
-            KeyCode::Char('a') => {
-                self.facts.push(Fact {
-                    id: 0,
-                    kind: FACT.into(),
-                    content: String::new(),
-                    topics: String::new(),
-                });
-                self.fact_sel = self.facts.len() - 1;
-                self.fact_edit = Some((self.fact_sel, false));
-                self.fact_new = true;
-            }
-            KeyCode::Char('p') => {
-                self.facts.push(Fact {
-                    id: 0,
-                    kind: PREF.into(),
-                    content: String::new(),
-                    topics: String::new(),
-                });
-                self.fact_sel = self.facts.len() - 1;
-                self.fact_edit = Some((self.fact_sel, false));
-                self.fact_new = true;
-            }
-            KeyCode::Char('t') if n > 0 => self.fact_edit = Some((self.fact_sel, true)),
-            KeyCode::Char('d') if n > 0 => {
-                let fact = self.facts.remove(self.fact_sel);
-                if fact.id != 0 {
-                    db::delete_fact(fact.id)?;
+            KeyCode::Char('a') => self.new_fact(FACT),
+            KeyCode::Char('p') => self.new_fact(PREF),
+            KeyCode::Char('r') => self.new_fact(VOICE_EXAMPLE),
+            KeyCode::Char('d') if n > 0 => match db::delete_fact(self.facts[self.fact_sel].id) {
+                Ok(()) => {
+                    self.facts.remove(self.fact_sel);
+                    self.fact_sel = self.fact_sel.min(self.facts.len().saturating_sub(1));
+                    super::toast_set(&mut self.toast, "registro excluído da base");
                 }
-                self.fact_sel = self.fact_sel.min(self.facts.len().saturating_sub(1));
-                super::toast_set(&mut self.toast, "registro excluído da base");
+                Err(error) => {
+                    super::toast_set(&mut self.toast, format!("falha ao excluir: {error:#}"))
+                }
+            },
+            KeyCode::Enter | KeyCode::Char('t') if n > 0 => {
+                let record = &self.facts[self.fact_sel];
+                self.fact_edit = Some(FactEdit {
+                    index: Some(self.fact_sel),
+                    kind: record.kind.clone(),
+                    content: TextEditor::new(record.content.clone()),
+                    topics: TextEditor::new(record.topics.clone()),
+                    editing_topics: k.code == KeyCode::Char('t'),
+                });
+                self.edit_scroll = TextScroll::default();
             }
-            KeyCode::Enter if n > 0 => self.fact_edit = Some((self.fact_sel, false)),
             KeyCode::Tab | KeyCode::Right => {
                 self.tab = (self.tab + 1) % TABS.len();
                 self.field = 0;
@@ -310,6 +293,57 @@ impl ConfigureApp {
             _ => {}
         }
         Ok(Flow::Continue)
+    }
+
+    fn new_fact(&mut self, kind: &str) {
+        self.fact_edit = Some(FactEdit {
+            index: None,
+            kind: kind.to_owned(),
+            content: TextEditor::new(String::new()),
+            topics: TextEditor::new(String::new()),
+            editing_topics: false,
+        });
+        self.edit_scroll = TextScroll::default();
+    }
+
+    fn commit_fact(&mut self) {
+        let Some(edit) = &self.fact_edit else { return };
+        let content = edit.content.text.trim();
+        let topics = edit.topics.text.trim();
+        if content.is_empty() {
+            super::toast_set(&mut self.toast, "preencha o conteúdo do registro");
+            return;
+        }
+        let result = if let Some(index) = edit.index {
+            let record = &mut self.facts[index];
+            db::update_fact(record.id, content, topics).map(|()| {
+                record.content = content.to_owned();
+                record.topics = topics.to_owned();
+            })
+        } else {
+            db::insert_fact(&edit.kind, content, topics).map(|id| {
+                self.facts.push(Fact {
+                    id,
+                    kind: edit.kind.clone(),
+                    content: content.to_owned(),
+                    topics: topics.to_owned(),
+                });
+                self.fact_sel = self.facts.len() - 1;
+            })
+        };
+        match result {
+            Ok(()) => {
+                self.fact_edit = None;
+                super::toast_set(&mut self.toast, "registro salvo na base");
+            }
+            Err(error) => super::toast_set(&mut self.toast, format!("falha ao salvar: {error:#}")),
+        }
+    }
+
+    fn apply_profile_edit(&mut self) {
+        if let Some(editor) = self.profile_edit.take() {
+            *self.value_mut() = editor.text.trim().to_owned();
+        }
     }
 
     fn fields_len(&self) -> usize {
@@ -335,42 +369,69 @@ impl ConfigureApp {
         }
     }
 
-    fn value(&self) -> String {
+    fn value(&self, field: usize) -> &str {
         match self.tab {
-            0 => match self.field {
-                0 => self.profile.name.clone(),
-                1 => self.profile.role.clone(),
-                2 => self.profile.bio.clone(),
-                3 => self.profile.industry.clone(),
-                4 => self.profile.audience.clone(),
-                5 => self.profile.topics.clone(),
-                6 => self.profile.tone.clone(),
-                7 => self.profile.language.clone(),
-                8 => self.profile.voice_prefs.clone(),
-                _ => self.profile.goals.clone(),
+            0 => match field {
+                0 => &self.profile.name,
+                1 => &self.profile.role,
+                2 => &self.profile.bio,
+                3 => &self.profile.industry,
+                4 => &self.profile.audience,
+                5 => &self.profile.topics,
+                6 => &self.profile.tone,
+                7 => &self.profile.language,
+                8 => &self.profile.voice_prefs,
+                _ => &self.profile.goals,
             },
-            1 => match self.field {
-                0 => self.cfg.ai_base_url.clone(),
-                _ => self.cfg.ai_model.clone(),
+            1 => match field {
+                0 => &self.cfg.ai_base_url,
+                _ => &self.cfg.ai_model,
             },
-            _ => self.cfg.linkedin_author_urn.clone(),
+            _ => &self.cfg.linkedin_author_urn,
         }
     }
 
-    fn save(&self) -> Result<()> {
-        db::save_profile(&self.profile)
+    fn save(&mut self) -> Result<()> {
+        if self.profile != self.saved_profile {
+            db::save_profile(&self.profile)?;
+            self.saved_profile.clone_from(&self.profile);
+        }
+        Ok(())
     }
 
-    pub fn render(&mut self, f: &mut ratatui::Frame) -> Option<super::CursorPos> {
+    fn save_with_feedback(&mut self) {
+        match self.save() {
+            Ok(()) => super::toast_set(&mut self.toast, "perfil salvo"),
+            Err(error) => super::toast_set(
+                &mut self.toast,
+                format!("falha ao salvar perfil: {error:#}"),
+            ),
+        }
+    }
+
+    fn leave(&mut self, flow: Flow) -> Flow {
+        match self.save() {
+            Ok(()) => flow,
+            Err(error) => {
+                super::toast_set(
+                    &mut self.toast,
+                    format!("falha ao salvar perfil: {error:#}"),
+                );
+                Flow::Continue
+            }
+        }
+    }
+
+    pub fn render(&mut self, f: &mut ratatui::Frame) {
         if self.tab == 3 {
-            return self.render_base(f);
+            self.render_base(f);
+            return;
         }
-        let mut cursor = None;
         let area = f.area();
         let chunks = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(2),
         ])
         .split(area);
 
@@ -381,26 +442,10 @@ impl ConfigureApp {
             chunks[0],
         );
 
-        let (names, values): (Vec<String>, Vec<String>) = {
-            let names: Vec<String> = match self.tab {
-                0 => PROFILE_FIELDS.iter().map(|s| (*s).to_string()).collect(),
-                1 => AI_FIELDS.iter().map(|s| (*s).to_string()).collect(),
-                _ => LI_FIELDS.iter().map(|s| (*s).to_string()).collect(),
-            };
-            let mut vals = Vec::new();
-            let saved_field = self.field;
-            for i in 0..names.len() {
-                self.field = i;
-                let v = self.value();
-                vals.push(if self.editing && i == saved_field {
-                    let caret = if super::blink_on() { "│" } else { "" };
-                    format!("> {v}{caret}")
-                } else {
-                    v
-                });
-            }
-            self.field = saved_field;
-            (names, vals)
+        let names: &[&str] = match self.tab {
+            0 => &PROFILE_FIELDS,
+            1 => &AI_FIELDS,
+            _ => &LI_FIELDS,
         };
 
         let visible = usize::from((chunks[1].height / 3).max(1)).min(names.len());
@@ -410,13 +455,11 @@ impl ConfigureApp {
             .min(names.len() - visible);
         for (row, i) in (self.first_field..self.first_field + visible).enumerate() {
             let name = &names[i];
-            let val = &values[i];
             let field_area = Rect {
                 y: chunks[1].y + row as u16 * 3,
                 height: chunks[1].height.min(3),
                 ..chunks[1]
             };
-            let selected = i == self.field && self.editing;
             let title = format!(" {name} ");
             let block =
                 Block::default()
@@ -430,32 +473,17 @@ impl ConfigureApp {
             let inner = block.inner(field_area);
             f.render_widget(block, field_area);
             if i == self.field {
-                self.field_scroll
-                    .render(f, wrapped_paragraph(val.as_str()), inner);
+                let value = self.value(i).to_owned();
+                self.field_scroll.render(f, wrapped_paragraph(value), inner);
             } else {
-                f.render_widget(wrapped_paragraph(val.as_str()), inner);
-            }
-            if selected {
-                let content_len = val.chars().count();
-                let (dy, dx) = super::wrapped_end(val, inner.width as usize);
-                cursor = Some((
-                    inner.x + (dx as u16).min(inner.width.saturating_sub(1)),
-                    inner.y + (dy as u16).min(2),
-                ));
-                let _ = (content_len, cursor);
+                f.render_widget(wrapped_paragraph(self.value(i)), inner);
             }
         }
 
         let hint = match self.tab {
-            0 => "informe aqui quem você é — a IA usa esses campos para gerar seus posts",
-            1 => "configure a IA no .env",
-            2 => "configure o LinkedIn no .env",
-            _ => "",
-        };
-        let status = if self.status.is_empty() {
-            hint.to_string()
-        } else {
-            self.status.clone()
+            0 => PROFILE_HINTS[self.field],
+            1 => "Somente leitura · configure a IA no .env",
+            _ => "Somente leitura · configure o LinkedIn no .env",
         };
         let controls = if self.tab == 0 {
             super::help_line(&[
@@ -474,14 +502,26 @@ impl ConfigureApp {
                 ("Esc", "voltar"),
             ])
         };
-        f.render_widget(Paragraph::new(format!("{controls}   {status}")), chunks[2]);
-        cursor
+        f.render_widget(
+            Paragraph::new(vec![Line::from(controls), Line::from(hint)]),
+            chunks[2],
+        );
+        if let Some(editor) = &self.profile_edit {
+            let title = format!(
+                " {} · {} ",
+                PROFILE_FIELDS[self.field], PROFILE_HINTS[self.field]
+            );
+            render_editor(
+                f,
+                &title,
+                " Enter: confirmar · Alt+Enter: nova linha · Esc: cancelar ",
+                editor,
+                &mut self.edit_scroll,
+            );
+        }
     }
-}
 
-impl ConfigureApp {
-    fn render_base(&mut self, f: &mut ratatui::Frame) -> Option<super::CursorPos> {
-        let cursor: Option<super::CursorPos> = None;
+    fn render_base(&mut self, f: &mut ratatui::Frame) {
         let area = f.area();
         let chunks = Layout::vertical([
             Constraint::Length(1),
@@ -499,11 +539,7 @@ impl ConfigureApp {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .title(match self.fact_edit {
-                Some((_, true)) => " temas do registro (Enter confirma, Esc cancela) ",
-                Some((_, false)) => " conteúdo do registro (Enter confirma, Esc cancela) ",
-                None => " base de conhecimento: matéria-prima factual e preferências editoriais ",
-            });
+            .title(" Base de conhecimento ");
         let inner = block.inner(chunks[1]);
         f.render_widget(block, chunks[1]);
 
@@ -511,51 +547,32 @@ impl ConfigureApp {
         let mut wrapped_rows = 0;
         let mut selected_row = 0;
         if self.facts.is_empty() {
-            lines.push(Line::from(""));
             lines.push(Line::from(
-                "  nada aqui ainda — A adiciona um fato, P adiciona uma preferência",
+                " A: novo fato · P: nova preferência · R: referência de voz",
             ));
         }
         for (i, fact) in self.facts.iter().enumerate() {
-            let tag = if fact.is_preference() {
-                "pref "
-            } else {
-                "fato "
+            let tag = match fact.kind.as_str() {
+                PREF => "pref",
+                VOICE_EXAMPLE => "voz ",
+                _ => "fato",
             };
-            let caret = if super::blink_on() { "│" } else { " " };
-            let content_caret = if self.fact_edit == Some((i, false)) {
-                caret
-            } else {
-                ""
-            };
-            let topics_caret = if self.fact_edit == Some((i, true)) {
-                caret
-            } else {
-                ""
-            };
-            let content_style = if self.fact_edit.is_some_and(|(selected, _)| i == selected) {
-                Style::default().fg(FOCUS).add_modifier(Modifier::BOLD)
-            } else if i == self.fact_sel {
+            let style = if i == self.fact_sel {
                 Style::default().bg(THEME).fg(Color::Black)
             } else {
                 Style::default()
             };
-            let content = Text::from(format!(" {tag} {}{content_caret}", fact.content));
-            let topics = (!fact.topics.is_empty() || !topics_caret.is_empty())
-                .then(|| Text::from(format!("      temas: {}{topics_caret}", fact.topics)));
-            for (topics_mode, text) in
-                std::iter::once((false, content)).chain(topics.map(|text| (true, text)))
-            {
-                if self.reveal_fact && i <= self.fact_sel {
-                    if i == self.fact_sel && !topics_mode {
-                        selected_row = wrapped_rows;
-                    }
+            let content = Text::from(format!(" {tag} {}", fact.content));
+            let topics = (!fact.topics.is_empty())
+                .then(|| Text::from(format!("      temas: {}", fact.topics)));
+            if i == self.fact_sel {
+                selected_row = wrapped_rows;
+            }
+            for text in std::iter::once(content).chain(topics) {
+                if self.reveal_fact && i < self.fact_sel {
                     wrapped_rows += wrapped_paragraph(text.clone()).line_count(inner.width);
-                    if self.fact_edit == Some((i, topics_mode)) {
-                        selected_row = wrapped_rows.saturating_sub(1);
-                    }
                 }
-                lines.extend(text.into_iter().map(|line| line.style(content_style)));
+                lines.extend(text.style(style));
             }
         }
         if self.reveal_fact {
@@ -563,21 +580,32 @@ impl ConfigureApp {
         }
         self.base_scroll.render(f, wrapped_paragraph(lines), inner);
 
-        let extra = match self.fact_edit {
-            Some(_) => " (Enter confirma · Esc cancela)",
-            None => "",
-        };
         let status = super::help_line(&[
-            ("↑/↓ · PgUp/PgDn", "navegar"),
             ("A", "novo fato"),
             ("P", "nova preferência"),
-            ("Enter", "editar conteúdo"),
-            ("T", "editar temas"),
+            ("R", "referência de voz"),
+            ("Enter", "editar"),
+            ("T", "temas"),
             ("D", "excluir"),
-            ("Esc", "salvar e voltar"),
-        ]) + extra;
+        ]);
         f.render_widget(Paragraph::new(status), chunks[2]);
-        cursor
+        if let Some(edit) = &self.fact_edit {
+            let (title, editor) = if edit.editing_topics {
+                (
+                    " Temas · separe por vírgulas. Preferências sem temas valem para todos os posts. ",
+                    &edit.topics,
+                )
+            } else {
+                (" Conteúdo do registro ", &edit.content)
+            };
+            render_editor(
+                f,
+                title,
+                " Tab: trocar campo · Enter: salvar · Alt+Enter: nova linha · Esc: cancelar ",
+                editor,
+                &mut self.edit_scroll,
+            );
+        }
     }
 }
 
@@ -622,5 +650,72 @@ mod tests {
         assert!(screen(&mut app).contains("ÚLTIMO REGISTRO"));
         app.handle_event(key(KeyCode::Home)).unwrap();
         assert!(!screen(&mut app).contains("ÚLTIMO REGISTRO"));
+    }
+
+    fn press(app: &mut ConfigureApp, code: KeyCode) {
+        app.handle_event(KeyEvent::new(code, KeyModifiers::NONE))
+            .expect("evento de configuração");
+    }
+
+    #[test]
+    fn escape_cancels_profile_field_before_leaving() {
+        let _db = TestDb::new("configure_cancel_profile");
+        let profile = Profile {
+            name: "Ana".into(),
+            ..Profile::default()
+        };
+        db::save_profile(&profile).unwrap();
+        let mut app = ConfigureApp::new().unwrap();
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.profile.name, "Ana");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(db::load_profile().unwrap().name, "Ana");
+    }
+
+    #[test]
+    fn escape_cancels_existing_fact_content_and_topics() {
+        let _db = TestDb::new("configure_cancel_fact");
+        db::insert_fact(FACT, "Migrei serviços", "Rust").unwrap();
+        let mut app = ConfigureApp::new().unwrap();
+        press(&mut app, KeyCode::Left);
+
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('!'));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Char('!'));
+        press(&mut app, KeyCode::Esc);
+
+        assert_eq!(app.facts[0].content, "Migrei serviços");
+        assert_eq!(app.facts[0].topics, "Rust");
+        let facts = db::list_facts().unwrap();
+        assert_eq!(facts[0].content, "Migrei serviços");
+        assert_eq!(facts[0].topics, "Rust");
+    }
+
+    #[test]
+    fn voice_example_saves_content_and_topics_together() {
+        let _db = TestDb::new("configure_voice_example");
+        let mut app = ConfigureApp::new().unwrap();
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Char('r'));
+        for character in "Escrevo com exemplos.".chars() {
+            press(&mut app, KeyCode::Char(character));
+        }
+        press(&mut app, KeyCode::Tab);
+        for character in "Rust".chars() {
+            press(&mut app, KeyCode::Char(character));
+        }
+        press(&mut app, KeyCode::Enter);
+
+        let facts = db::list_facts().unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].kind, VOICE_EXAMPLE);
+        assert_eq!(facts[0].content, "Escrevo com exemplos.");
+        assert_eq!(facts[0].topics, "Rust");
     }
 }

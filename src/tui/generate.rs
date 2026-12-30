@@ -9,9 +9,10 @@ use ratatui::{
 
 use crate::{
     ai, db,
-    models::{Post, PostStatus},
+    models::{DraftContext, Post, PostStatus},
 };
 
+use super::editor::{TextEditor, render_editor};
 use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
 
 const GREETING: &str = "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema? Sobre o que você quer falar na sua área? Pode jogar um rascunho a gente vai refinando até ficar no ponto.";
@@ -19,6 +20,12 @@ const GREETING: &str = "Oi! Vamos criar um post juntos.\n\nMe conta: qual o tema
 enum LeaveDraft {
     Exit,
     Open(Box<Post>),
+}
+
+struct PendingReply {
+    reply: ai::Reply,
+    context: DraftContext,
+    new_topic: bool,
 }
 
 pub struct GenerateApp {
@@ -29,13 +36,22 @@ pub struct GenerateApp {
     input_scroll: TextScroll,
     input: String,
     draft_id: Option<i64>,
+    scheduled_source: Option<i64>,
+    context: DraftContext,
+    variants: Vec<String>,
+    selected_variant: usize,
+    preview_dirty: bool,
+    reviewing: bool,
+    review_scroll: TextScroll,
+    editor: Option<TextEditor>,
+    confirm_replacement: bool,
     status: String,
     busy: bool,
     picker: Option<(Vec<Post>, ListState)>,
     pub(super) toast: super::ToastState,
     leave_draft: Option<LeaveDraft>,
     saved_len: usize,
-    pending_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<String>>>,
+    pending_rx: Option<std::sync::mpsc::Receiver<Result<PendingReply>>>,
     spinner_tick: usize,
     pub(super) blink: bool,
 }
@@ -52,6 +68,15 @@ impl GenerateApp {
             input_scroll: TextScroll::default(),
             input: String::new(),
             draft_id: None,
+            scheduled_source: None,
+            context: DraftContext::default(),
+            variants: Vec::new(),
+            selected_variant: 0,
+            preview_dirty: false,
+            reviewing: false,
+            review_scroll: TextScroll::default(),
+            editor: None,
+            confirm_replacement: false,
             status: String::new(),
             busy: false,
             picker: None,
@@ -71,10 +96,11 @@ impl GenerateApp {
         res.map(|_| ())
     }
 
-    pub(super) fn event_loop(
-        &mut self,
-        term: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
-    ) -> Result<Flow> {
+    pub(super) fn event_loop(&mut self, term: &mut super::Term) -> Result<Flow> {
+        super::with_bracketed_paste(term, |term| self.run_events(term))
+    }
+
+    fn run_events(&mut self, term: &mut super::Term) -> Result<Flow> {
         loop {
             super::toast_active(&mut self.toast);
             self.poll_ai_response();
@@ -85,14 +111,30 @@ impl GenerateApp {
             })?;
             let _ = cursor_pos;
             term.hide_cursor()?;
-            if let Some(Event::Key(k)) = super::poll_key(super::POLL_TICK)? {
-                match self.handle_event(k)? {
+            match super::poll_key(super::POLL_TICK)? {
+                Some(Event::Key(k)) => match self.handle_event(k)? {
                     Flow::Continue => {}
                     flow => return Ok(flow),
+                },
+                Some(Event::Paste(text)) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.insert(&text);
+                    } else if !self.reviewing
+                        && !self.busy
+                        && self.picker.is_none()
+                        && self.leave_draft.is_none()
+                    {
+                        self.input.extend(
+                            text.chars()
+                                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')),
+                        );
+                        self.input_scroll.follow_end();
+                    }
                 }
-            } else {
-                self.blink = !self.blink;
-                self.spinner_tick = self.spinner_tick.wrapping_add(1);
+                _ => {
+                    self.blink = !self.blink;
+                    self.spinner_tick = self.spinner_tick.wrapping_add(1);
+                }
             }
         }
     }
@@ -103,6 +145,9 @@ impl GenerateApp {
         }
         if super::is_quit(&k) {
             return Ok(Flow::Exit);
+        }
+        if self.reviewing {
+            return self.handle_review(k);
         }
         if let Some((posts, sel_state)) = &mut self.picker {
             match k.code {
@@ -128,7 +173,7 @@ impl GenerateApp {
                         if self.has_unsaved_changes() {
                             self.leave_draft = Some(LeaveDraft::Open(Box::new(post)));
                         } else {
-                            self.open_post(post);
+                            self.try_open_post(post);
                         }
                     }
                 }
@@ -151,19 +196,8 @@ impl GenerateApp {
         }
         if self.leave_draft.is_some() {
             match k.code {
-                KeyCode::Char('s' | 'n') => {
-                    if k.code == KeyCode::Char('s')
-                        && let Err(error) = self.save_draft()
-                    {
-                        super::toast_set(&mut self.toast, format!("falha ao salvar: {error:#}"));
-                        return Ok(Flow::Continue);
-                    }
-                    match self.leave_draft.take() {
-                        Some(LeaveDraft::Exit) => return Ok(Flow::Back),
-                        Some(LeaveDraft::Open(post)) => self.open_post(*post),
-                        None => {}
-                    }
-                }
+                KeyCode::Char('s') => self.open_review(),
+                KeyCode::Char('n') => return Ok(self.finish_leave()),
                 KeyCode::Esc => self.leave_draft = None,
                 _ => {}
             }
@@ -176,15 +210,17 @@ impl GenerateApp {
                 }
                 self.leave_draft = Some(LeaveDraft::Exit);
             }
-            KeyCode::Enter => self.send()?,
-            KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.save_draft()?
+            KeyCode::Enter => self.send(false)?,
+            KeyCode::Char('t') if k.modifiers.contains(KeyModifiers::CONTROL) => self.send(true)?,
+            KeyCode::Char('e' | 'f') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_review();
             }
             KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                let posts = db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled])?
-                    .into_iter()
-                    .chain(db::list_posts(&[PostStatus::Posted])?)
-                    .collect::<Vec<_>>();
+                let posts = db::list_posts(&[
+                    PostStatus::Draft,
+                    PostStatus::Scheduled,
+                    PostStatus::Posted,
+                ])?;
                 if posts.is_empty() {
                     self.status = "nenhum rascunho salvo ainda".into();
                 } else {
@@ -205,53 +241,74 @@ impl GenerateApp {
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        self.history.len() != self.saved_len || !self.input.is_empty()
+        self.history.len() != self.saved_len || self.preview_dirty || !self.input.is_empty()
     }
 
-    pub(super) fn open_post(&mut self, post: Post) {
-        self.history = vec![("assistant".into(), post.content)];
+    pub(super) fn open_post(&mut self, post: Post) -> Result<()> {
+        self.context = db::load_draft_context(post.id)?.unwrap_or_default();
+        self.history = vec![("assistant".into(), post.content.clone())];
+        self.variants = vec![post.content];
+        self.selected_variant = 0;
+        self.preview_dirty = false;
         self.saved_len = self.history.len();
         self.input.clear();
         self.status.clear();
         self.history_scroll.follow_end();
         self.input_scroll.follow_end();
-        let message = if post.status == PostStatus::Posted {
-            self.draft_id = None;
-            format!(
-                "post publicado #{} carregado · salvar cria um rascunho",
-                post.id
-            )
-        } else {
-            self.draft_id = Some(post.id);
-            format!("rascunho #{} carregado", post.id)
+        self.draft_id = (post.status == PostStatus::Draft).then_some(post.id);
+        self.scheduled_source = (post.status == PostStatus::Scheduled).then_some(post.id);
+        let message = match post.status {
+            PostStatus::Posted => format!("post publicado #{} · salvar cria um rascunho", post.id),
+            PostStatus::Scheduled => {
+                format!("post agendado #{} · salvar cria um rascunho", post.id)
+            }
+            _ => format!("rascunho #{} carregado", post.id),
         };
         super::toast_set(&mut self.toast, message);
+        Ok(())
     }
 
-    fn build_dossier(&self) -> Result<String> {
-        let facts = db::list_facts()?;
-        let prefs: Vec<_> = facts
-            .iter()
-            .filter(|f| f.is_preference())
-            .cloned()
-            .collect();
-        let mut posts = db::list_posts(&[PostStatus::Posted])?;
-        posts.extend(db::list_posts(&[PostStatus::Draft, PostStatus::Scheduled])?);
-        let dossier = ai::build_dossier(
-            &self.profile,
-            &ai::select_facts(&self.input, &facts, ai::MAX_FACTS),
-            &prefs[..prefs.len().min(ai::MAX_PREFS)],
-            &ai::select_examples(&self.input, &posts, ai::MAX_EXAMPLES),
-        );
-        Ok(dossier)
-    }
-
-    fn send(&mut self) -> Result<()> {
-        if self.input.trim().is_empty() {
-            return Ok(());
+    fn try_open_post(&mut self, post: Post) {
+        if let Err(error) = self.open_post(post) {
+            super::toast_set(&mut self.toast, format!("falha ao abrir post: {error:#}"));
         }
-        if self.busy {
-            super::toast_set(&mut self.toast, "IA ainda está respondendo — aguarde");
+    }
+
+    fn finish_leave(&mut self) -> Flow {
+        match self.leave_draft.take() {
+            Some(LeaveDraft::Exit) => Flow::Back,
+            Some(LeaveDraft::Open(post)) => {
+                self.try_open_post(*post);
+                Flow::Continue
+            }
+            None => Flow::Continue,
+        }
+    }
+
+    fn build_dossier(&self, new_topic: bool) -> Result<(DraftContext, String)> {
+        let records = db::list_facts_by_recency()?;
+        let posts = db::list_posts(&[PostStatus::Posted])?;
+        let empty = DraftContext::default();
+        let (context, selected) = if new_topic {
+            (&empty, None)
+        } else {
+            (
+                &self.context,
+                self.variants.get(self.selected_variant).map(String::as_str),
+            )
+        };
+        Ok(ai::generation_context(
+            &self.profile,
+            context,
+            &self.input,
+            &records,
+            &posts,
+            selected,
+        ))
+    }
+
+    fn send(&mut self, new_topic: bool) -> Result<()> {
+        if self.input.trim().is_empty() {
             return Ok(());
         }
         if !self.cfg.ai_ready() {
@@ -261,8 +318,8 @@ impl GenerateApp {
             );
             return Ok(());
         }
-        let dossier = match self.build_dossier() {
-            Ok(dossier) => dossier,
+        let (context, dossier) = match self.build_dossier(new_topic) {
+            Ok(value) => value,
             Err(error) => {
                 self.status = format!("falha ao ler o contexto: {error:#}");
                 return Ok(());
@@ -271,62 +328,37 @@ impl GenerateApp {
         self.history
             .push(("user".into(), std::mem::take(&mut self.input)));
         self.history_scroll.follow_end();
-        self.busy = true;
         let cfg = self.cfg.clone();
         let rules = ai::editorial_rules(&self.profile);
-        let history = self.history.clone();
+        let turns = if new_topic { 1 } else { 16 };
+        let history = self.history[self.history.len().saturating_sub(turns)..].to_vec();
         let (tx, rx) = std::sync::mpsc::channel();
-        self.pending_rx = Some(rx);
-        crate::log::debug("generate: despachando request p/ thread de IA");
-        std::thread::spawn(move || {
-            let runtime = match crate::runtime() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = tx.send(Err(error));
-                    return;
-                }
-            };
-            let mut res = runtime.block_on(ai::chat(&cfg, &rules, &dossier, &history, None));
-            // validação determinística: limite de caracteres regenerado em código
-            if let Ok(first) = &res
-                && !ai::fits_limit(first)
-            {
-                crate::log::warn(&format!(
-                    "resposta excedeu {} chars ({}) — regenerando reduzida",
-                    ai::MAX_POST_CHARS,
-                    crate::models::count_chars(first)
-                ));
-                let shorten = ai::shorten_request(first);
-                let retry =
-                    runtime.block_on(ai::chat(&cfg, &rules, &dossier, &history, Some(&shorten)));
-                match retry {
-                    Ok(second) if ai::fits_limit(&second) => res = Ok(second),
-                    Ok(second) => {
-                        crate::log::warn(&format!(
-                            "regeneração ainda excedeu a meta ({} caracteres)",
-                            crate::models::count_chars(&second)
-                        ));
-                        if crate::models::count_chars(&second) < crate::models::count_chars(first) {
-                            res = Ok(second);
-                        }
-                    }
-                    Err(e) => {
-                        crate::log::error(&format!(
-                            "regeneração do limite falhou: {e:#} — usando 1ª resposta"
-                        ));
-                    }
-                }
+        let worker = std::thread::Builder::new()
+            .name("generate-post".into())
+            .spawn(move || {
+                let reply = crate::runtime()
+                    .and_then(|runtime| {
+                        runtime.block_on(ai::generate(&cfg, &rules, &dossier, &history))
+                    })
+                    .map(|reply| PendingReply {
+                        reply,
+                        context,
+                        new_topic,
+                    });
+                let _ = tx.send(reply);
+            });
+        match worker {
+            Ok(_) => {
+                self.busy = true;
+                self.pending_rx = Some(rx);
+                self.status.clear();
             }
-            match &res {
-                Ok(_) => crate::log::debug("generate: resposta da IA chegou"),
-                Err(e) => crate::log::error(&format!("generate: falha da IA: {e:#}")),
-            }
-            let _ = tx.send(res);
-        });
+            Err(error) => self.restore_request(&error.into()),
+        }
         Ok(())
     }
 
-    /// Coleta a resposta da IA (thread de fundo) — chamado a cada tick do loop.
+    /// Coleta a resposta da IA (thread de fundo) a cada tick.
     pub(super) fn poll_ai_response(&mut self) {
         use std::sync::mpsc::TryRecvError;
 
@@ -343,39 +375,148 @@ impl GenerateApp {
         self.pending_rx = None;
         self.busy = false;
         match result {
-            Ok(reply) => {
-                self.history.push(("assistant".into(), reply));
+            Ok(PendingReply {
+                reply,
+                context,
+                new_topic,
+            }) => {
+                if new_topic {
+                    self.history.drain(..self.history.len().saturating_sub(1));
+                    self.saved_len = 0;
+                    self.variants.clear();
+                    self.selected_variant = 0;
+                }
+                self.context = context;
+                let ai::Reply { variants, comments } = reply;
+                if let Some(first) = variants.first() {
+                    self.history.push(("assistant".into(), first.clone()));
+                    self.selected_variant = 0;
+                    self.variants = variants;
+                    self.preview_dirty = true;
+                }
+                if !comments.is_empty() {
+                    self.history.push(("comment".into(), comments));
+                }
                 self.status.clear();
             }
-            Err(error) => {
-                if let Some((_, request)) = self.history.pop() {
-                    self.input = request;
-                    self.input_scroll.follow_end();
+            Err(error) => self.restore_request(&error),
+        }
+    }
+
+    fn restore_request(&mut self, error: &anyhow::Error) {
+        if let Some((_, request)) = self.history.pop() {
+            self.input = request;
+            self.input_scroll.follow_end();
+        }
+        crate::log::error(&format!("generate: falha da IA: {error:#}"));
+        self.status = format!("erro: {error} · revise a mensagem e tente novamente");
+    }
+
+    fn open_review(&mut self) {
+        if self.variants.is_empty() {
+            super::toast_set(&mut self.toast, "nenhum post disponível para revisar");
+            return;
+        }
+        self.reviewing = true;
+        self.review_scroll = TextScroll::default();
+    }
+
+    fn handle_review(&mut self, k: KeyEvent) -> Result<Flow> {
+        let control = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.confirm_replacement {
+            match k.code {
+                KeyCode::Char('s' | 'S') => {
+                    self.confirm_replacement = false;
+                    return Ok(self.commit_review(true));
                 }
-                self.status = format!("erro: {error} · revise a mensagem e tente novamente");
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => self.confirm_replacement = false,
+                _ => {}
+            }
+            return Ok(Flow::Continue);
+        }
+        if let Some(editor) = &mut self.editor {
+            match k.code {
+                KeyCode::Esc => self.editor = None,
+                KeyCode::Char('s') if control => {
+                    let text = editor.text.trim();
+                    if text == self.variants[self.selected_variant] {
+                        self.editor = None;
+                    } else if text.is_empty() {
+                        super::toast_set(&mut self.toast, "o post está vazio");
+                    } else {
+                        self.variants[self.selected_variant] = text.to_owned();
+                        self.preview_dirty = true;
+                        self.editor = None;
+                    }
+                }
+                _ => {
+                    editor.handle(k);
+                }
+            }
+            return Ok(Flow::Continue);
+        }
+        let last = self.variants.len() - 1;
+        let selected = self.selected_variant;
+        match k.code {
+            KeyCode::Esc => self.reviewing = false,
+            KeyCode::Left => {
+                self.selected_variant = if selected == 0 { last } else { selected - 1 }
+            }
+            KeyCode::Right => {
+                self.selected_variant = if selected == last { 0 } else { selected + 1 }
+            }
+            KeyCode::Enter => {
+                self.editor = Some(TextEditor::new(self.variants[selected].clone()));
+            }
+            KeyCode::Char('f') if control => return Ok(self.commit_review(false)),
+            KeyCode::Char('r') if control && self.scheduled_source.is_some() => {
+                self.confirm_replacement = true;
+            }
+            key => {
+                self.review_scroll.handle(key);
+            }
+        }
+        if self.selected_variant != selected {
+            self.preview_dirty = true;
+            self.review_scroll = TextScroll::default();
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn commit_review(&mut self, replace_scheduled: bool) -> Flow {
+        match self.save_draft(replace_scheduled) {
+            Ok(()) => {
+                self.reviewing = false;
+                self.finish_leave()
+            }
+            Err(error) => {
+                super::toast_set(&mut self.toast, format!("falha ao salvar: {error:#}"));
+                Flow::Continue
             }
         }
     }
 
-    fn save_draft(&mut self) -> Result<()> {
-        let Some((_, last)) = self.history.iter().rev().find(|(r, _)| r == "assistant") else {
-            self.saved_len = self.history.len();
-            return Ok(());
+    fn save_draft(&mut self, replace_scheduled: bool) -> Result<()> {
+        let text = self
+            .variants
+            .get(self.selected_variant)
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("nenhum texto publicável selecionado"))?;
+        let target = if replace_scheduled {
+            self.scheduled_source.map(|id| (id, PostStatus::Scheduled))
+        } else {
+            self.draft_id.map(|id| (id, PostStatus::Draft))
         };
-        match self.draft_id {
-            Some(id) => {
-                db::update_post_content(id, last)?;
-                super::toast_set(&mut self.toast, format!("rascunho #{id} atualizado"));
-            }
-            None => {
-                let id = db::insert_post(last)?;
-                self.draft_id = Some(id);
-                super::toast_set(
-                    &mut self.toast,
-                    format!("salvo como rascunho #{id} (veja em Post)"),
-                );
-            }
-        }
+        let id = db::save_generated_post(text, &self.context, target)?;
+        let message = if replace_scheduled {
+            format!("texto do agendado #{id} substituído")
+        } else {
+            self.draft_id = Some(id);
+            self.scheduled_source = None;
+            format!("salvo como rascunho #{id}")
+        };
+        super::toast_set(&mut self.toast, message);
+        self.preview_dirty = false;
         self.saved_len = self.history.len();
         Ok(())
     }
@@ -387,19 +528,31 @@ impl GenerateApp {
             height: area.height.saturating_sub(6),
             ..area
         };
-        let profile_line = if self.profile.name.is_empty() {
-            "perfil não configurado — rode Configure antes (seus posts sairão genéricos)"
-                .to_string()
+        let profile_line = if self.profile.has_editorial_context() {
+            let summary = [
+                &self.profile.name,
+                &self.profile.role,
+                &self.profile.tone,
+                &self.profile.audience,
+            ]
+            .into_iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            if summary.is_empty() {
+                "perfil editorial configurado".into()
+            } else {
+                summary
+            }
         } else {
-            format!(
-                "{} · {} · tom: {}",
-                self.profile.name, self.profile.role, self.profile.tone
-            )
+            "perfil editorial inicial · ajuste público, tom e objetivo em Configure".into()
         };
         let block = Block::default().borders(Borders::ALL).title(format!(
-            " Generate  {profile_line}  |  rascunho: {} ",
-            self.draft_id
-                .map(|d| format!("#{d}"))
+            " Generate  {profile_line}  |  {} ",
+            self.scheduled_source
+                .map(|id| format!("agendado #{id}"))
+                .or_else(|| self.draft_id.map(|id| format!("rascunho #{id}")))
                 .unwrap_or_else(|| "—".into())
         ));
         let inner = block.inner(chat);
@@ -417,16 +570,10 @@ impl GenerateApp {
                 super::POSITIVE
             };
             lines.push(Line::from(""));
-            let label = if role == "user" {
-                "você".into()
-            } else {
-                let count = crate::models::count_chars(msg);
-                let warning = if ai::fits_limit(msg) {
-                    ""
-                } else {
-                    " · acima da meta editorial"
-                };
-                format!("IA · {count}/{} caracteres{warning}", ai::MAX_POST_CHARS)
+            let label = match role.as_str() {
+                "user" => "você".into(),
+                "comment" => "IA · comentário".into(),
+                _ => format!("IA · {}", post_counter(msg)),
             };
             lines.push(
                 Line::from(label).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
@@ -457,10 +604,10 @@ impl GenerateApp {
         let chunks = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(bottom);
         let status = if self.status.is_empty() {
             super::help_line(&[
-                ("↑/↓ · PgUp/PgDn", "histórico"),
                 ("Enter", "enviar"),
+                ("Ctrl+T", "novo tema"),
                 ("Ctrl+O", "abrir rascunho"),
-                ("Ctrl+F", "salvar"),
+                ("Ctrl+E/Ctrl+F", "revisar e salvar"),
                 ("Esc", "voltar"),
             ])
         } else {
@@ -471,7 +618,7 @@ impl GenerateApp {
         let input_block = Block::default()
             .borders(Borders::ALL)
             .title(" fale com a IA (Enter envia) ")
-            .title_bottom(" Shift+PgUp/PgDn: rolar entrada ");
+            .title_bottom(" ↑/↓: histórico · Shift+PgUp/PgDn: entrada ");
         let input_inner = input_block.inner(chunks[1]);
         f.render_widget(input_block, chunks[1]);
         self.input_scroll.render(
@@ -531,7 +678,7 @@ impl GenerateApp {
                 LeaveDraft::Exit => "Sair da conversa atual?",
                 LeaveDraft::Open(_) => "Abrir outro rascunho?",
             };
-            let msg_2 = "S: salvar post · N: descartar · Esc: cancelar";
+            let msg_2 = "S: revisar e salvar · N: descartar · Esc: cancelar";
             let msg_3 = "Pedidos ainda no campo serão descartados.";
             let rect = super::centered(area, (msg_2.chars().count() as u16 + 2).min(area.width), 6);
             let block = Block::default()
@@ -556,11 +703,78 @@ impl GenerateApp {
             );
             cursor = None;
         }
+        if self.reviewing {
+            self.render_review(f);
+            return None;
+        }
         if self.picker.is_some() || self.busy || self.leave_draft.is_some() {
             cursor = None;
         }
         cursor
     }
+
+    fn render_review(&mut self, f: &mut ratatui::Frame) {
+        if let Some(editor) = &self.editor {
+            let title = format!(" Editar post · {} ", post_counter(&editor.text));
+            render_editor(
+                f,
+                &title,
+                " Ctrl+S: aplicar · Esc: cancelar ",
+                editor,
+                &mut self.review_scroll,
+            );
+            return;
+        }
+        let text = &self.variants[self.selected_variant];
+        let review_title = format!(
+            " Prévia {}/{} · {} ",
+            self.selected_variant + 1,
+            self.variants.len(),
+            post_counter(text)
+        );
+        let area = f.area();
+        let modal = super::centered(
+            area,
+            area.width.saturating_sub(4),
+            area.height.saturating_sub(4),
+        );
+        let block = Block::default().borders(Borders::ALL).title(review_title);
+        let inner = block.inner(modal);
+        let help = if self.scheduled_source.is_some() {
+            "←/→: variante · Enter: editar · Ctrl+F: salvar cópia · Ctrl+R: substituir agendado · Esc: voltar"
+        } else {
+            "←/→: variante · Enter: editar · Ctrl+F: salvar rascunho · Esc: voltar"
+        };
+        let help = wrapped_paragraph(help).style(Style::default().fg(FOCUS));
+        let help_rows = help.line_count(inner.width).min(usize::from(inner.height)) as u16;
+        let chunks =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(help_rows)]).split(inner);
+        f.render_widget(Clear, modal);
+        f.render_widget(block, modal);
+        self.review_scroll
+            .render(f, wrapped_paragraph(text.as_str()), chunks[0]);
+        f.render_widget(help, chunks[1]);
+        if self.confirm_replacement
+            && let Some(id) = self.scheduled_source
+        {
+            super::render_confirmation(
+                f,
+                &format!(
+                    "Substituir o texto do agendado #{id} e manter o horário? S confirma · Esc cancela"
+                ),
+            );
+        }
+    }
+}
+
+fn post_counter(text: &str) -> String {
+    let count = crate::models::count_chars(text);
+    let notice = if ai::fits_limit(text) {
+        ""
+    } else {
+        " · acima da meta editorial"
+    };
+    format!("{count}/{} caracteres{notice}", ai::MAX_POST_CHARS)
 }
 
 #[cfg(test)]
@@ -577,7 +791,7 @@ mod tests {
 
     fn fake_ai(
         app: &mut GenerateApp,
-        responses: &[&'static str],
+        responses: &[&str],
     ) -> std::thread::JoinHandle<Vec<serde_json::Value>> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
@@ -585,7 +799,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         app.cfg.ai_base_url = format!("http://{}", listener.local_addr().unwrap());
         app.cfg.ai_api_key = "chave-ficticia".into();
-        let responses = responses.to_vec();
+        let responses: Vec<_> = responses
+            .iter()
+            .map(|response| (*response).to_owned())
+            .collect();
         std::thread::spawn(move || {
             responses.into_iter().map(|response| {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -612,8 +829,13 @@ mod tests {
                 let (status, payload) = if response.is_empty() {
                     ("503 Service Unavailable", "conteudo-sigiloso".into())
                 } else {
+                    let content = if response.starts_with('{') {
+                        response
+                    } else {
+                        serde_json::json!({"variants": [response], "comments": ""}).to_string()
+                    };
                     ("200 OK", serde_json::json!({
-                        "choices": [{"message": {"role": "assistant", "content": response}}]
+                        "choices": [{"message": {"role": "assistant", "content": content}}]
                     }).to_string())
                 };
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
@@ -647,7 +869,7 @@ mod tests {
             .execute("DROP TABLE facts", [])
             .unwrap();
         app.input = "pedido original".into();
-        app.send().unwrap();
+        app.send(false).unwrap();
         assert!(app.status.contains("falha ao ler o contexto"));
         assert_eq!(app.input, "pedido original");
         assert!(app.history.is_empty() && !app.busy && app.pending_rx.is_none());
@@ -663,7 +885,7 @@ mod tests {
         let mut app = GenerateApp::new().unwrap();
         let server = fake_ai(&mut app, &["", "resposta final"]);
         app.input = "  texto inicial  ".into();
-        app.send().unwrap();
+        app.send(false).unwrap();
         wait_reply(&mut app);
         assert_eq!(app.input, "  texto inicial  ");
         assert!(app.history.is_empty());
@@ -674,7 +896,7 @@ mod tests {
         assert!(!log.contains("conteudo-sigiloso"));
 
         app.input = "pedido revisado".into();
-        app.send().unwrap();
+        app.send(false).unwrap();
         wait_reply(&mut app);
         assert!(app.status.is_empty());
         assert_eq!(app.history.len(), 2);
@@ -707,11 +929,10 @@ mod tests {
         let a = db::insert_post("texto A").unwrap();
         let b = db::insert_post("texto B").unwrap();
         let mut app = GenerateApp::new().unwrap();
-        app.open_post(db::get_post(a).unwrap().unwrap());
+        app.open_post(db::get_post(a).unwrap().unwrap()).unwrap();
         app.history
             .push(("user".into(), "instrução privada de A".into()));
-        app.history
-            .push(("assistant".into(), "texto A revisado".into()));
+        app.variants = vec!["texto A revisado".into()];
         app.input = "pedido ainda no campo de A".into();
 
         let pick_b = |app: &mut GenerateApp| {
@@ -731,6 +952,8 @@ mod tests {
         pick_b(&mut app);
         app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE))
             .unwrap();
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
         assert_eq!(
             db::get_post(a).unwrap().unwrap().content,
             "texto A revisado"
@@ -741,7 +964,7 @@ mod tests {
 
         let server = fake_ai(&mut app, &["B revisado"]);
         app.input = "reformular encerramento".into();
-        app.send().unwrap();
+        app.send(false).unwrap();
         wait_reply(&mut app);
         let requests = server.join().unwrap();
         let turns = requests[0]["messages"].as_array().unwrap();
@@ -828,8 +1051,9 @@ mod tests {
             "publicado não deve ser o alvo da edição"
         );
 
-        app.history
-            .push(("assistant".into(), "texto reescrito pela IA".into()));
+        app.variants = vec!["texto reescrito pela IA".into()];
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
         app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
             .unwrap();
 
@@ -860,8 +1084,9 @@ mod tests {
             .unwrap();
         assert_eq!(app.draft_id, Some(id));
 
-        app.history
-            .push(("assistant".into(), "rascunho ajustado".into()));
+        app.variants = vec!["rascunho ajustado".into()];
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
         app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
             .unwrap();
 
@@ -869,5 +1094,185 @@ mod tests {
         assert_eq!(post.status, PostStatus::Draft);
         assert_eq!(post.content, "rascunho ajustado");
         assert_eq!(db::list_posts(&[PostStatus::Draft]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refinements_keep_facts_after_reopening_and_can_start_a_new_topic() {
+        let _db = TestDb::new("generate_resume_context");
+        let fact = db::insert_fact("fact", "Migramos oito serviços", "migração").unwrap();
+        let another =
+            db::insert_fact("fact", "Extraímos métricas dos logs", "observabilidade").unwrap();
+        let mut app = GenerateApp::new().unwrap();
+        let server = fake_ai(&mut app, &["primeiro texto", "texto curto"]);
+        app.input = "Escreva sobre a migracao".into();
+        app.send(false).unwrap();
+        wait_reply(&mut app);
+        app.input = "Mais curto".into();
+        app.send(false).unwrap();
+        wait_reply(&mut app);
+
+        for request in server.join().unwrap() {
+            let dossier = request["messages"][1]["content"].as_str().unwrap();
+            assert!(dossier.contains("Migramos oito serviços"));
+            assert!(dossier.contains("Escreva sobre a migracao"));
+        }
+        app.save_draft(false).unwrap();
+        let id = app.draft_id.unwrap();
+        assert_eq!(
+            db::load_draft_context(id).unwrap().unwrap().fact_ids,
+            [fact]
+        );
+
+        let mut resumed = GenerateApp::new().unwrap();
+        resumed
+            .open_post(db::get_post(id).unwrap().unwrap())
+            .unwrap();
+        let server = fake_ai(&mut resumed, &["revisado", "novo assunto"]);
+        resumed.input = "Melhore o gancho".into();
+        resumed.send(false).unwrap();
+        wait_reply(&mut resumed);
+        resumed.input = "Escreva sobre observabilidade".into();
+        resumed
+            .handle_event(key(KeyCode::Char('t'), KeyModifiers::CONTROL))
+            .unwrap();
+        wait_reply(&mut resumed);
+        let requests = server.join().unwrap();
+        let resumed_messages = requests[0]["messages"].as_array().unwrap();
+        assert!(
+            resumed_messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Migramos oito serviços")
+        );
+        let fresh = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(fresh.len(), 3);
+        let dossier = fresh[1]["content"].as_str().unwrap();
+        assert!(dossier.contains("Extraímos métricas dos logs"));
+        assert!(!dossier.contains("Migramos oito serviços"));
+        assert_eq!(resumed.context.fact_ids, [another]);
+    }
+
+    #[test]
+    fn saves_only_the_selected_edited_variant_and_never_the_comment() {
+        let _db = TestDb::new("generate_preview_variant");
+        let mut app = GenerateApp::new().unwrap();
+        let server = fake_ai(
+            &mut app,
+            &[
+                r#"{"variants":[],"comments":"Qual foi o resultado?"}"#,
+                r#"{"variants":["Opção um","Opção dois"],"comments":"Mais algum detalhe?"}"#,
+            ],
+        );
+        app.input = "Faça um post sobre minha experiência".into();
+        app.send(false).unwrap();
+        wait_reply(&mut app);
+        app.open_review();
+        assert!(!app.reviewing);
+        assert!(db::list_posts(&[PostStatus::Draft]).unwrap().is_empty());
+
+        app.input = "Foram oito serviços. Sugira duas opções.".into();
+        app.send(false).unwrap();
+        wait_reply(&mut app);
+        server.join().unwrap();
+        app.open_review();
+        for (code, modifiers) in [
+            (KeyCode::Right, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('✓'), KeyModifiers::NONE),
+            (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            (KeyCode::Char('f'), KeyModifiers::CONTROL),
+        ] {
+            app.handle_event(key(code, modifiers)).unwrap();
+        }
+        let saved = db::get_post(app.draft_id.unwrap()).unwrap().unwrap();
+        assert_eq!(saved.content, "Opção dois\n✓");
+        assert!(
+            app.history
+                .iter()
+                .any(|(role, text)| role == "comment" && text == "Mais algum detalhe?")
+        );
+    }
+
+    #[test]
+    fn shortening_preserves_short_variants_and_original_comments() {
+        let _db = TestDb::new("generate_shorten_variants");
+        let mut app = GenerateApp::new().unwrap();
+        let first = "a".repeat(ai::MAX_POST_CHARS + 1);
+        let last = "é".repeat(ai::MAX_POST_CHARS + 2);
+        let initial = serde_json::json!({
+            "variants": [first, "variante curta", last],
+            "comments": "Comentário original"
+        })
+        .to_string();
+        let server = fake_ai(
+            &mut app,
+            &[
+                &initial,
+                r#"{"variants":["primeira reduzida","última reduzida"],"comments":"Comentário da revisão"}"#,
+            ],
+        );
+        app.input = "Gere três versões".into();
+        app.send(false).unwrap();
+        wait_reply(&mut app);
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(
+            app.variants,
+            ["primeira reduzida", "variante curta", "última reduzida"]
+        );
+        assert_eq!(app.history.last().unwrap().1, "Comentário original");
+    }
+
+    #[test]
+    fn scheduled_edits_require_confirmation_and_default_to_a_copy() {
+        let _db = TestDb::new("generate_scheduled_review");
+        let id = db::insert_post("texto na agenda").unwrap();
+        let date = chrono::Utc::now() + Duration::hours(1);
+        db::schedule_post(id, date).unwrap();
+        let mut app = GenerateApp::new().unwrap();
+        app.open_post(db::get_post(id).unwrap().unwrap()).unwrap();
+        app.variants[0] = "cópia para revisar".into();
+        app.open_review();
+        app.handle_event(key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+        let copy = db::get_post(app.draft_id.unwrap()).unwrap().unwrap();
+        assert_eq!(copy.content, "cópia para revisar");
+        assert_eq!(copy.status, PostStatus::Draft);
+        let original = db::get_post(id).unwrap().unwrap();
+        assert_eq!(original.content, "texto na agenda");
+        assert!(original.schedule_active);
+
+        app.open_post(original).unwrap();
+        app.variants[0] = "substituição confirmada".into();
+        app.open_review();
+        app.handle_event(key(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE))
+            .unwrap();
+        let updated = db::get_post(id).unwrap().unwrap();
+        assert_eq!(updated.content, "substituição confirmada");
+        assert_eq!(updated.status, PostStatus::Scheduled);
+        assert_eq!(updated.scheduled_at, Some(date));
+        assert!(updated.schedule_active);
+    }
+
+    #[test]
+    fn draft_scheduled_in_another_session_cannot_be_overwritten_as_a_draft() {
+        let _db = TestDb::new("generate_concurrently_scheduled");
+        let id = db::insert_post("original").unwrap();
+        let mut app = GenerateApp::new().unwrap();
+        app.open_post(db::get_post(id).unwrap().unwrap()).unwrap();
+        db::schedule_post(id, chrono::Utc::now() + Duration::hours(1)).unwrap();
+        app.variants[0] = "revisão local".into();
+        app.open_review();
+        app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert!(app.reviewing);
+        assert_eq!(app.variants[0], "revisão local");
+        assert_eq!(db::get_post(id).unwrap().unwrap().content, "original");
     }
 }
