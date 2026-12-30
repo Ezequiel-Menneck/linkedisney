@@ -140,7 +140,7 @@ impl HubApp {
                     if k.code == KeyCode::Enter
                         && let Some(post) = self.selected().cloned()
                     {
-                        app.open_post(post);
+                        app.open_post(post)?;
                     }
                     app.event_loop(term)?
                 }

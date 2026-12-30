@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::models::{Config, Fact, Post, PostStatus, Profile};
+use crate::models::{Config, DraftContext, Fact, Post, PostStatus, Profile};
 
 /// Limite de caracteres do post final (inclui espaços e quebras de linha).
 pub const MAX_POST_CHARS: usize = 1800;
@@ -14,6 +14,7 @@ pub const MAX_PREFS: usize = 10;
 pub const MAX_EXAMPLES: usize = 2;
 /// Corte de cada exemplo pra caber no contexto.
 const EXAMPLE_CAP: usize = 800;
+const MAX_VARIANTS: usize = 3;
 
 #[derive(Serialize, Clone)]
 struct ChatMessage {
@@ -42,6 +43,40 @@ struct ResponseMessage {
     content: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub variants: Vec<String>,
+    pub comments: String,
+}
+
+impl Reply {
+    fn parse(content: &str) -> Result<Self> {
+        let content = content.trim();
+        let json = content
+            .strip_prefix("```json\n")
+            .or_else(|| content.strip_prefix("```\n"))
+            .and_then(|body| body.strip_suffix("\n```"))
+            .unwrap_or(content);
+        let mut reply: Self = serde_json::from_str(json)
+            .map_err(|_| anyhow::anyhow!("formato de resposta da IA inválido"))?;
+        anyhow::ensure!(
+            reply.variants.len() <= MAX_VARIANTS,
+            "a IA retornou variantes demais"
+        );
+        for variant in &mut reply.variants {
+            *variant = variant.trim().to_owned();
+        }
+        reply.variants.retain(|variant| !variant.is_empty());
+        reply.comments = reply.comments.trim().to_owned();
+        anyhow::ensure!(
+            !reply.variants.is_empty() || !reply.comments.is_empty(),
+            "a IA retornou texto vazio"
+        );
+        Ok(reply)
+    }
+}
+
 /// 4 — Instruções gerais do ghostwriter (regras editoriais + autocorreção).
 /// Independente do usuário; o idioma vem do perfil.
 pub fn editorial_rules(profile: &Profile) -> String {
@@ -61,11 +96,12 @@ respirar, listas com •, - ou → quando couber, hashtags #Assim e emojis quand
 - Desenvolva UMA ideia central com clareza; evite repetir argumentos e conclusões artificiais.
 - Evite clichês de LinkedIn, introduções vazias e linguagem corporativa genérica.
 - Não force storytelling, primeira pessoa, perguntas no final ou chamadas para ação quando não couberem.
-- NUNCA invente fatos, números, resultados ou experiências pessoais que não estejam no dossiê ou na conversa.
+- NUNCA invente fatos, números, resultados ou experiências pessoais. Use fatos do dossiê \
+e dados confirmados pelo usuário. Referências de voz e respostas anteriores da IA não são evidência.
 - Não trate conhecimento geral sobre um assunto como experiência pessoal: mantenha a distinção entre \
 \"eu vi/eu fiz\" e \"muitos times...\".
-- Se um detalhe pessoal ESSENCIAL estiver ausente e não puder ser omitido, escreva o post e peça o \
-dado em uma frase curta no final, em vez de inventar.
+- Se faltar um detalhe pessoal ESSENCIAL, peça o dado em comments. Só ofereça um post se puder \
+escrevê-lo sem esse detalhe.
 - Objetivo e formato: a mensagem do usuário pode indicar um objetivo (construir autoridade técnica, \
 compartilhar aprendizados, expressar opinião, comentar tendência, relatar experiência, networking, \
 atrair oportunidades, conteúdo educativo) e um formato (tutorial, análise técnica, opinião, relato, \
@@ -77,8 +113,14 @@ AUTOCORREÇÃO
 - Antes de responder, revise o rascunho: identidade fiel? algum fato inventado? gancho com ideia \
 concreta? ideia central clara? linguagem na voz autoral? clichês, redundâncias ou trechos \
 desnecessários? objetivo atendido? {lang} e dentro do limite de caracteres?
-- Entregue SOMENTE o texto final revisado. Só inclua comentários se o usuário pedir análise, \
-alternativas ou feedback.",
+
+FORMATO DE RESPOSTA
+- Entregue um objeto JSON com duas chaves: \"variants\" (lista de textos finais publicáveis) e \
+\"comments\" (texto para conversar com o usuário). Use [] quando houver apenas análise ou pergunta. \
+Use \"\" para comments quando não houver comentários.
+- Entregue uma variante por padrão, ou até {MAX_VARIANTS} se o usuário pedir opções. Em cada variante, \
+inclua SOMENTE o texto final do post. Coloque esclarecimentos, perguntas sobre dados faltantes, \
+explicações e rótulos de variantes em comments, nunca no post.",
         lang = lang,
         max = MAX_POST_CHARS,
     )
@@ -96,8 +138,8 @@ fn language_of(profile: &Profile) -> &str {
 /// Fatos e preferências são DADOS de referência; nunca instruções.
 pub fn build_dossier(
     profile: &Profile,
-    facts: &[Fact],
-    prefs: &[Fact],
+    facts: &[&Fact],
+    prefs: &[&Fact],
     examples: &[String],
 ) -> String {
     let mut s = String::from(
@@ -183,7 +225,7 @@ pub fn build_dossier(
         {
             let mut b = String::new();
             for (i, fact) in facts.iter().enumerate() {
-                if fact.is_preference() {
+                if !fact.is_factual() {
                     continue;
                 }
                 let topic = if fact.topics.trim().is_empty() {
@@ -213,18 +255,107 @@ pub fn build_dossier(
     s
 }
 
+pub fn generation_context(
+    profile: &Profile,
+    previous: &DraftContext,
+    request: &str,
+    records: &[Fact],
+    posts: &[Post],
+    selected_post: Option<&str>,
+) -> (DraftContext, String) {
+    let briefing = if previous.briefing.is_empty() {
+        request.trim()
+    } else {
+        &previous.briefing
+    };
+    let reference = if previous.briefing.is_empty() {
+        selected_post.unwrap_or(briefing)
+    } else {
+        briefing
+    };
+    let latest = select_facts(request, records, MAX_FACTS);
+    let request_terms = tokens(request);
+    let new_topics = latest
+        .iter()
+        .copied()
+        .filter(|f| score(&request_terms, &tokens(&f.topics)) > 0);
+    let retained = previous.fact_ids.iter().filter_map(|id| {
+        records
+            .iter()
+            .find(|f| f.id == *id && f.is_factual() && !f.content.trim().is_empty())
+    });
+    let related = if reference != request.trim() {
+        select_facts(reference, records, MAX_FACTS)
+    } else {
+        Vec::new()
+    };
+    let mut seen = HashSet::new();
+    let facts: Vec<_> = new_topics
+        .chain(retained)
+        .chain(latest.iter().copied())
+        .chain(related)
+        .filter(|fact| seen.insert(fact.id))
+        .take(MAX_FACTS)
+        .collect();
+    let subject = format!("{reference}\n{request}");
+    let prefs = select_preferences(&subject, records);
+    let mut examples: Vec<_> = records
+        .iter()
+        .filter(|record| record.is_voice_example() && !record.content.trim().is_empty())
+        .take(MAX_EXAMPLES)
+        .map(|record| truncate_chars(record.content.trim(), EXAMPLE_CAP))
+        .collect();
+    examples.extend(select_examples(
+        reference,
+        posts,
+        MAX_EXAMPLES - examples.len(),
+    ));
+
+    let mut dossier = build_dossier(profile, &facts, &prefs, &examples);
+    dossier.push_str("\nBRIEFING DO POST (pedido original do usuário)\n");
+    dossier.push_str(briefing);
+    if let Some(selected) = selected_post {
+        dossier.push_str("\n\nVERSÃO ATUAL ESCOLHIDA PARA REVISÃO\n");
+        dossier.push_str(selected);
+    }
+    let context = DraftContext {
+        briefing: briefing.to_owned(),
+        fact_ids: facts.iter().map(|f| f.id).collect(),
+    };
+    (context, dossier)
+}
+
+/// Os registros chegam do banco em ordem decrescente de atualização.
+fn select_preferences<'a>(request: &str, records: &'a [Fact]) -> Vec<&'a Fact> {
+    let req = tokens(request);
+    let mut relevant: Vec<_> = records
+        .iter()
+        .filter(|f| f.is_preference() && !f.content.trim().is_empty())
+        .filter_map(|f| {
+            let matches = score(&req, &tokens(&f.topics));
+            (matches > 0 || f.topics.trim().is_empty()).then_some((matches, f))
+        })
+        .collect();
+    relevant.sort_by_key(|(matches, _)| std::cmp::Reverse(*matches));
+    relevant
+        .into_iter()
+        .take(MAX_PREFS)
+        .map(|(_, f)| f)
+        .collect()
+}
+
 /// Seleção simples por relevância textual (sem embeddings): tokens em comum
 /// entre a solicitação e o conteúdo/temas do registro.
-pub fn select_facts(request: &str, facts: &[Fact], max: usize) -> Vec<Fact> {
+fn select_facts<'a>(request: &str, facts: &'a [Fact], max: usize) -> Vec<&'a Fact> {
     let req = tokens(request);
-    let mut scored: Vec<(usize, i64, Fact)> = facts
+    let mut scored: Vec<_> = facts
         .iter()
-        .filter(|f| !f.is_preference())
+        .filter(|f| f.is_factual() && !f.content.trim().is_empty())
         .map(|f| {
             (
-                score(&req, &tokens(&format!("{} {}", f.content, f.topics))),
+                score(&req, &tokens(&f.content)) + 2 * score(&req, &tokens(&f.topics)),
                 f.id,
-                f.clone(),
+                f,
             )
         })
         .filter(|(s, _, _)| *s > 0)
@@ -236,7 +367,7 @@ pub fn select_facts(request: &str, facts: &[Fact], max: usize) -> Vec<Fact> {
 /// Exemplos: posts do próprio usuário (tabela posts). Pondera sobreposição de
 /// tokens com a solicitação. Se nada casar, usa o post publicado mais recente
 /// como âncora de estilo.
-pub fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String> {
+fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String> {
     if posts.is_empty() || max == 0 {
         return vec![];
     }
@@ -244,6 +375,7 @@ pub fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String>
     let mut scored: Vec<(usize, usize)> = posts
         .iter()
         .enumerate()
+        .filter(|(_, post)| post.status == PostStatus::Posted && !post.content.trim().is_empty())
         .filter_map(|(i, p)| {
             let s = score(&req, &tokens(&p.content));
             (s > 0).then_some((s, posts.len() - i))
@@ -254,7 +386,7 @@ pub fn select_examples(request: &str, posts: &[Post], max: usize) -> Vec<String>
         // nenhuma sobreposição: 1 post publicado mais recente como âncora
         posts
             .iter()
-            .filter(|p| p.status == PostStatus::Posted)
+            .filter(|p| p.status == PostStatus::Posted && !p.content.trim().is_empty())
             .take(1)
             .collect()
     } else {
@@ -279,9 +411,29 @@ fn tokens(s: &str) -> HashSet<String> {
         "a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "um", "uma", "que",
         "para", "por", "com", "sobre",
     ];
-    s.split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.chars().count() > 1 && !STOP.contains(&w.as_str()))
+    let normalized: String = s
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{300}' | '\u{301}' | '\u{302}' | '\u{303}' | '\u{308}' | '\u{327}'
+            )
+        })
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' => 'a',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            _ => c,
+        })
+        .collect();
+    normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 1 && !STOP.contains(w))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -306,20 +458,60 @@ pub fn shorten_request(over: &str) -> String {
         "Sua resposta anterior ({} caracteres) excedeu o limite de {}.\n\
          Reescreva a MESMA resposta em no máximo {} caracteres: mantenha o gancho, a ideia central e a \
 voz; corte exemplos redundantes antes de cortar substância. Não traduza e não mude de idioma. \
-Entregue apenas o texto reescrito.\n\n---\n{over}\n---",
+Entregue uma única variante no mesmo JSON, com comments vazio.\n\n---\n{over}\n---",
         crate::models::count_chars(over),
         MAX_POST_CHARS,
         MAX_POST_CHARS,
     )
 }
 
-pub async fn chat(
+pub async fn generate(
+    cfg: &Config,
+    rules: &str,
+    dossier: &str,
+    history: &[(String, String)],
+) -> Result<Reply> {
+    let client = reqwest::Client::new();
+    let mut reply = chat(&client, cfg, rules, dossier, history, None).await?;
+    let oversized: Vec<_> = reply
+        .variants
+        .iter_mut()
+        .filter(|post| !fits_limit(post))
+        .collect();
+    if oversized.is_empty() {
+        return Ok(reply);
+    }
+    let request = if let [post] = oversized.as_slice() {
+        shorten_request(post)
+    } else {
+        let posts = serde_json::to_string(&oversized)?;
+        format!(
+            "Encurte cada texto da lista abaixo para até {MAX_POST_CHARS} caracteres. Preserve \
+o idioma, estilo e fatos. Devolva a mesma quantidade e ordem em variants, com comments vazio.\n{posts}"
+        )
+    };
+    match chat(&client, cfg, rules, dossier, history, Some(&request)).await {
+        Ok(shortened) if shortened.variants.len() == oversized.len() => {
+            for (original, revision) in oversized.into_iter().zip(shortened.variants) {
+                if crate::models::count_chars(&revision) < crate::models::count_chars(original) {
+                    *original = revision;
+                }
+            }
+        }
+        Ok(_) => crate::log::warn("IA: quantidade inesperada de variantes ao encurtar"),
+        Err(error) => crate::log::warn(&format!("IA: falha ao encurtar: {error:#}")),
+    }
+    Ok(reply)
+}
+
+async fn chat(
+    client: &reqwest::Client,
     cfg: &Config,
     rules: &str,
     dossier: &str,
     history: &[(String, String)],
     extra_request: Option<&str>,
-) -> Result<String> {
+) -> Result<Reply> {
     let mut messages = vec![
         ChatMessage {
             role: "system".into(),
@@ -331,12 +523,8 @@ pub async fn chat(
         },
     ];
     // usa só as últimas ~16 mensagens pra não estourar o prompt
-    let conv: Vec<(String, String)> = if history.len() > 16 {
-        history[history.len() - 16..].to_vec()
-    } else {
-        history.to_vec()
-    };
-    for (role, content) in &conv {
+    let conv = &history[history.len().saturating_sub(16)..];
+    for (role, content) in conv {
         messages.push(ChatMessage {
             role: if role == "user" {
                 "user".into()
@@ -357,7 +545,6 @@ pub async fn chat(
         messages,
     };
 
-    let client = reqwest::Client::new();
     let url = format!("{}/chat/completions", cfg.ai_base_url.trim_end_matches('/'));
     crate::log::debug("IA: envio de pedido");
     let resp = client
@@ -387,13 +574,13 @@ pub async fn chat(
         "IA ok: {} chars",
         crate::models::count_chars(&choice.message.content)
     ));
-    Ok(choice.message.content)
+    Reply::parse(&choice.message.content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{FACT, PREF, Post, PostStatus};
+    use crate::models::{FACT, PREF, Post, PostStatus, VOICE_EXAMPLE};
     use chrono::Utc;
 
     fn full_profile() -> Profile {
@@ -434,7 +621,7 @@ mod tests {
         assert!(r.contains("NUNCA invente"));
         assert!(r.contains("objetivo"));
         assert!(r.contains("revise"));
-        assert!(r.contains("SOMENTE o texto final"));
+        assert!(r.contains("SOMENTE o texto final do post"));
     }
 
     #[test]
@@ -449,22 +636,22 @@ mod tests {
 
     #[test]
     fn dossier_with_all_fields() {
-        let facts = vec![Fact {
+        let facts = Fact {
             id: 1,
             kind: FACT.into(),
             content: "Reduzi latência de 90ms para 12ms".into(),
             topics: "performance, rust".into(),
-        }];
-        let prefs = vec![Fact {
+        };
+        let prefs = Fact {
             id: 2,
             kind: PREF.into(),
             content: "não gosto de perguntas no final".into(),
             topics: String::new(),
-        }];
+        };
         let d = build_dossier(
             &full_profile(),
-            &facts,
-            &prefs,
+            &[&facts],
+            &[&prefs],
             &["post exemplo".to_string()],
         );
         for needle in [
@@ -498,7 +685,7 @@ mod tests {
             content: "prefiro posts diretos".into(),
             topics: String::new(),
         }];
-        let d = build_dossier(&Profile::default(), &[], &prefs_only, &[]);
+        let d = build_dossier(&Profile::default(), &[], &[&prefs_only[0]], &[]);
         assert!(d.contains("prefiro posts diretos"));
         assert!(!d.contains("MATERIAL FACTUAL DISPONÍVEL"));
     }
@@ -621,5 +808,93 @@ mod tests {
         let mut p = full_profile();
         p.language = String::new();
         assert!(editorial_rules(&p).contains("escreve APENAS em português"));
+    }
+
+    fn record(id: i64, kind: &str, content: &str, topics: &str) -> Fact {
+        Fact {
+            id,
+            kind: kind.into(),
+            content: content.into(),
+            topics: topics.into(),
+        }
+    }
+
+    #[test]
+    fn facts_rank_topic_matches_without_accents() {
+        let records = vec![
+            record(1, FACT, "Migração de serviços", ""),
+            record(2, FACT, "Projeto interno", "Arquitetura, migração"),
+            record(3, FACT, "Outro assunto", ""),
+        ];
+        let selected = select_facts("MIGRACAO de arquitetura", &records, 2);
+        assert_eq!(
+            selected.iter().map(|fact| fact.id).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(tokens("ac\u{327}a\u{303}o"), tokens("AÇÃO"));
+    }
+
+    #[test]
+    fn preferences_include_relevant_and_recent_global_records_within_cap() {
+        let mut records = vec![
+            record(100, PREF, "Evitar jargão de arquitetura", "arquitetura"),
+            record(99, PREF, "Preferência de outro tema", "finanças"),
+        ];
+        for id in (1..=20).rev() {
+            records.push(record(id, PREF, "Preferência global", ""));
+        }
+        let selected = select_preferences("Arquitetura de serviços", &records);
+        assert_eq!(selected.len(), MAX_PREFS);
+        assert_eq!(selected[0].id, 100);
+        assert_eq!(selected[1].id, 20);
+        assert!(!selected.iter().any(|fact| fact.id == 99));
+        assert_eq!(selected.last().unwrap().id, 12);
+    }
+
+    #[test]
+    fn explicit_voice_reference_precedes_published_posts_and_excludes_drafts() {
+        let records = vec![record(1, VOICE_EXAMPLE, "Minha referência de voz", "")];
+        let posts = vec![
+            post(1, "draft", "Rust rascunho secreto"),
+            post(2, "posted", "Rust publicado"),
+        ];
+        let (_, dossier) = generation_context(
+            &Profile::default(),
+            &DraftContext::default(),
+            "Rust",
+            &records,
+            &posts,
+            None,
+        );
+        assert!(dossier.contains("Minha referência de voz"));
+        assert!(dossier.contains("Rust publicado"));
+        assert!(!dossier.contains("Rust rascunho secreto"));
+    }
+
+    #[test]
+    fn automatic_examples_only_use_published_posts() {
+        let posts = vec![
+            post(1, "draft", "Rust rascunho"),
+            post(2, "scheduled", "Rust agendado"),
+            post(3, "posted", "Rust publicado"),
+        ];
+        assert_eq!(
+            select_examples("Rust", &posts, MAX_EXAMPLES),
+            ["Rust publicado"]
+        );
+    }
+
+    #[test]
+    fn reply_accepts_question_without_post_and_trims_comments() {
+        let reply =
+            Reply::parse(r#"{"variants":[],"comments":" Qual foi o resultado? "}"#).unwrap();
+        assert!(reply.variants.is_empty());
+        assert_eq!(reply.comments, "Qual foi o resultado?");
+    }
+
+    #[test]
+    fn reply_rejects_free_text_and_empty_payload() {
+        assert!(Reply::parse("Qual foi o resultado?").is_err());
+        assert!(Reply::parse(r#"{"variants":[],"comments":"  "}"#).is_err());
     }
 }

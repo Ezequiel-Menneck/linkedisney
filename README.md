@@ -22,8 +22,8 @@ Use `linkedisney` se o executável estiver no `PATH`. Na raiz do projeto, você 
 | Comando | O que faz |
 | --- | --- |
 | `linkedisney` | Abre a tela Hoje, com rascunhos recentes e o próximo envio ativo. |
-| `linkedisney configure` | Abre a configuração do perfil editorial e da Base de fatos e preferências. Também mostra a configuração de IA e LinkedIn em uso. |
-| `linkedisney generate` | Abre a conversa com a IA para criar e revisar posts. Use **Enter** para enviar o pedido, **Ctrl+F** para salvar como rascunho e **Ctrl+O** para abrir um post salvo. |
+| `linkedisney configure` | Abre o perfil editorial e a Base de fatos, preferências e referências de voz. Também mostra a configuração de IA e LinkedIn em uso. |
+| `linkedisney generate` | Abre a conversa com a IA para criar e revisar posts. Use **Enter** para enviar, **Ctrl+E** ou **Ctrl+F** para abrir a prévia e **Ctrl+O** para abrir um post salvo. |
 | `linkedisney post` | Abre a lista de posts para revisar, editar, excluir, agendar ou publicar manualmente. Use **S** para agendar e **P** para publicar mediante confirmação. |
 | `linkedisney login --print-token` | Abre o navegador para autorizar o app no LinkedIn. Emite o token para você colocar em `LINKEDIN_ACCESS_TOKEN` e informa o valor de `LINKEDIN_AUTHOR_URN` no terminal. Use também para renovar o token. |
 | `linkedisney run-due` | Tenta publicar todos os agendamentos ativos que já venceram e encerra. É o comando que o cron chama e funciona com a interface fechada. |
@@ -71,13 +71,16 @@ A CLI lê o `.env` do diretório atual. `--env-file ARQUIVO` substitui esse arqu
 
 ## Gerar e salvar sem publicar
 
-1. Abra `linkedisney configure`. Na aba **Perfil**, use **Enter** para editar e **Ctrl+S** para salvar. Use **Tab** para acessar a aba **Base**, onde **A** adiciona fatos e **P** adiciona preferências.
-2. Abra `linkedisney generate`, escreva o pedido e pressione **Enter**. Use **Ctrl+F** para salvar a resposta como rascunho, **Ctrl+O** para abrir um post salvo e **Esc** para voltar.
-3. Abra `linkedisney post` para revisar o rascunho. Use **Enter** para abrir o detalhe, **E** para editar e **Esc** no editor para escolher entre salvar e descartar. O envio manual exige **P** e confirmação.
+1. Abra `linkedisney configure`. Na aba **Perfil**, use **Enter** para editar e confirmar o campo, **Esc** para cancelar a edição e **Ctrl+S** para salvar. Use **Tab** para acessar a aba **Base**, onde **A** adiciona fatos, **P** adiciona preferências, **R** adiciona referências de voz e **T** edita temas. Preferências sem tema valem para todos os posts. As temáticas têm prioridade quando se aplicam ao pedido, com preferência pelas mais recentes.
+2. Abra `linkedisney generate`, escreva o pedido e pressione **Enter**. Continue a conversa para refinar o texto. **Ctrl+T** envia o texto atual como novo tema e reinicia o contexto da conversa. Perguntas e comentários da IA aparecem na conversa, separados da prévia do post.
+3. Use **Ctrl+E** ou **Ctrl+F** para abrir a prévia. Se houver variantes, escolha com **←/→**. Pressione **Enter** para editar, **Ctrl+S** para aplicar e **Esc** para cancelar a edição. Na prévia, **Ctrl+F** salva o rascunho. Ao refinar um post agendado, o padrão é criar uma cópia como rascunho. **Ctrl+R** permite substituir o texto agendado após confirmação. **Esc** volta e **Ctrl+O** abre um post salvo.
+4. Abra `linkedisney post` para revisar o rascunho. Use **Enter** para abrir o detalhe, **E** para editar e **Esc** no editor para escolher entre salvar e descartar. O envio manual exige **P** e confirmação.
+
+A meta editorial é de 1.800 caracteres. A prévia permite revisar o texto manualmente. Ao salvar um rascunho gerado, o app guarda o briefing e os IDs dos fatos selecionados para retomar o contexto nas próximas revisões.
 
 ### Dados enviados ao provedor de IA
 
-Ao enviar um pedido, a aplicação envia as instruções editoriais, o histórico recente da conversa, os campos preenchidos do perfil, fatos selecionados por relevância, preferências e trechos de posts usados como exemplos. Os exemplos podem vir de rascunhos, agendamentos ou posts publicados. Se o texto ultrapassar a meta editorial, o pedido de revisão também inclui a resposta longa. A chave de IA autentica essas requisições. As credenciais do LinkedIn são usadas nas chamadas de login e publicação ao LinkedIn. Confira o perfil, a Base e os posts antes de enviar informações que deseja manter privadas.
+Ao enviar um pedido, a aplicação envia as instruções editoriais, o briefing, a versão selecionada para revisão, o histórico recente da conversa, os campos editoriais do perfil, fatos selecionados por relevância, preferências aplicáveis e trechos de exemplos de escrita. Referências de voz cadastradas na Base têm prioridade. A seleção automática usa posts publicados. Se o texto ultrapassar a meta editorial, o pedido de revisão também inclui a resposta longa. A chave de IA autentica essas requisições. As credenciais do LinkedIn são usadas nas chamadas de login e publicação ao LinkedIn. Confira o perfil, a Base e os posts antes de enviar informações que deseja manter privadas.
 
 ## Login e publicação no LinkedIn
 
@@ -93,7 +96,7 @@ Autorize no navegador, aguarde a confirmação no terminal e configure `LINKEDIN
 
 ## Armazenamento local
 
-O perfil, a Base, os posts e os metadados de expiração ficam em `linkedisney.db`. A aplicação escreve diagnósticos em `linkedisney.log` e pode rotacioná-lo para `linkedisney.log.1`. O diretório padrão independe da pasta em que você abre a CLI:
+O perfil, a Base, os posts, o contexto dos rascunhos e os metadados de expiração ficam em `linkedisney.db`. A aplicação escreve diagnósticos em `linkedisney.log` e pode rotacioná-lo para `linkedisney.log.1`. O diretório padrão independe da pasta em que você abre a CLI:
 
 - macOS — `~/Library/Application Support/linkedisney`
 - Linux — `$XDG_DATA_HOME/linkedisney` ou `~/.local/share/linkedisney`

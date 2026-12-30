@@ -1,4 +1,5 @@
 pub mod configure;
+mod editor;
 pub mod generate;
 pub mod hub;
 pub mod post;
@@ -37,6 +38,18 @@ pub enum Flow {
 }
 
 pub type Term = Terminal<CrosstermBackend<io::Stdout>>;
+
+fn with_bracketed_paste<T>(
+    term: &mut Term,
+    run: impl FnOnce(&mut Term) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    execute!(term.backend_mut(), event::EnableBracketedPaste)?;
+    let result = run(term);
+    let reset = execute!(term.backend_mut(), event::DisableBracketedPaste);
+    let value = result?;
+    reset?;
+    Ok(value)
+}
 
 pub fn setup() -> io::Result<Term> {
     enable_raw_mode()?;
