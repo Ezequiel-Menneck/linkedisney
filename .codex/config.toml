@@ -1,0 +1,5 @@
+# Project-local defaults. Agent-specific models are defined in agents/*.toml.
+# Do not override the user's selected model or reasoning effort for the root.
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 2
