@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout},
     style::{Color, Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
@@ -10,7 +10,7 @@ use ratatui::{
 
 use crate::models::{Post, PostStatus};
 
-use super::{FOCUS, Flow, THEME, TextScroll, wrapped_paragraph};
+use super::{FOCUS, Flow, THEME, TextScroll, modal_line_rows, modal_rect, wrapped_paragraph};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Filter {
@@ -262,9 +262,20 @@ impl PostApp {
                             self.reload()?;
                         }
                     } else {
-                        match crate::db::delete_post(id) {
+                        let result = if action == "delete_draft" {
+                            crate::db::delete_draft(id)
+                        } else {
+                            crate::db::delete_post(id)
+                        };
+                        match result {
                             Ok(()) => {
-                                super::toast_set(&mut self.toast, format!("post #{id} excluído"))
+                                self.detail = None;
+                                let kind = if action == "delete_draft" {
+                                    "Rascunho"
+                                } else {
+                                    "Post"
+                                };
+                                super::toast_set(&mut self.toast, format!("{kind} #{id} excluído"));
                             }
                             Err(e) => super::toast_set(&mut self.toast, e.to_string()),
                         }
@@ -292,7 +303,7 @@ impl PostApp {
             .is_some_and(|(id, _)| Some(*id) == target)
             && matches!(
                 k.code,
-                KeyCode::Char('u' | 'v' | 'd' | 'e' | 's' | 'p' | 'a')
+                KeyCode::Char('u' | 'v' | 'd' | 'D' | 'e' | 's' | 'p' | 'a')
             )
         {
             super::toast_set(&mut self.toast, "Envio em andamento");
@@ -304,6 +315,15 @@ impl PostApp {
             }
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') => self.detail = None,
+                KeyCode::Char('d' | 'D') => {
+                    if let Some(draft) = self
+                        .detail
+                        .as_ref()
+                        .filter(|p| p.status == PostStatus::Draft)
+                    {
+                        self.confirming_action = Some((draft.id, "delete_draft"));
+                    }
+                }
                 KeyCode::Char('p') => {
                     if let Some(d) = self.detail.clone() {
                         if d.status.is_open() {
@@ -450,9 +470,18 @@ impl PostApp {
                     self.confirming_action = Some((p.id, "published"));
                 }
             }
-            KeyCode::Char('d') => {
-                if let Some(id) = self.selected_id() {
-                    self.confirming_action = Some((id, "delete"));
+            KeyCode::Char('d' | 'D') => {
+                if let Some(post) = self.list.selected().and_then(|i| self.posts.get(i)) {
+                    match post.status {
+                        PostStatus::Draft => {
+                            self.confirming_action = Some((post.id, "delete_draft"))
+                        }
+                        PostStatus::Publishing => super::toast_set(
+                            &mut self.toast,
+                            "Confira o envio reservado antes de excluir",
+                        ),
+                        _ => self.confirming_action = Some((post.id, "delete")),
+                    }
                 }
             }
             KeyCode::Char('u') => {
@@ -828,16 +857,10 @@ impl PostApp {
                 "release_scheduled" => format!(
                     "# recuperar #{id} como agendado? Verifique o LinkedIn; pode duplicar se envio antigo retomar. Enter: informar data · outra: cancelar"
                 ),
+                "delete_draft" => super::draft_delete_prompt(*id),
                 _ => format!("# apagar o post #{id}? (Enter: sim · qualquer: não)"),
             };
-            let rect = modal_rect(area, &[&msg], 64);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .style(Style::default().fg(FOCUS));
-            let inner = block.inner(rect);
-            f.render_widget(Clear, rect);
-            f.render_widget(block, rect);
-            f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), inner);
+            super::render_confirmation(f, &msg);
         }
         if self.editor_confirm {
             let msg_1 = "Alterações não salvas — o que fazer?";
@@ -936,22 +959,6 @@ fn parse_schedule_input(input: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn modal_rect(area: Rect, lines: &[&str], max_width: u16) -> Rect {
-    let width = area.width.min(max_width);
-    let content_width = width.saturating_sub(2).max(1) as usize;
-    let wrapped_rows = lines
-        .iter()
-        .flat_map(|line| line.split('\n'))
-        .map(|line| modal_line_rows(line, content_width))
-        .sum::<usize>();
-    let height = ((wrapped_rows + 2).min(area.height as usize)) as u16;
-    super::centered(area, width, height)
-}
-
-fn modal_line_rows(line: &str, width: usize) -> usize {
-    line.chars().count().max(1).div_ceil(width.max(1))
-}
-
 /// Data exibida na lista: publicados mostram a data real de publicação;
 /// agendados mostram a data agendada. A data agendada nunca se sobrepõe à real.
 fn post_meta(post: &Post) -> Option<(String, Style)> {
@@ -1013,6 +1020,13 @@ fn detail_help(status: PostStatus) -> String {
             ("U", "liberar reserva"),
             ("Esc", "fechar detalhe"),
         ]),
+        PostStatus::Draft => super::help_line(&[
+            ("C", "copiar"),
+            ("P", "postar"),
+            ("E", "editar"),
+            ("D", "excluir"),
+            ("Esc", "fechar detalhe"),
+        ]),
         _ => super::help_line(&[
             ("C", "copiar"),
             ("P", "postar"),
@@ -1029,6 +1043,7 @@ mod tests {
     use crate::db;
     use crate::db::test_support::TestDb;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::layout::Rect;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1194,6 +1209,30 @@ mod tests {
         let post = db::get_post(id).unwrap().unwrap();
         assert_eq!(post.status, PostStatus::Draft);
         assert!(post.scheduled_at.is_none());
+    }
+
+    #[test]
+    fn draft_deletion_from_list_and_detail_requires_confirmation() {
+        let _db = TestDb::new("post_delete_draft");
+        let older = db::insert_post("rascunho anterior").unwrap();
+        let newer = db::insert_post("rascunho recente").unwrap();
+        let mut app = PostApp::new().unwrap();
+        assert_eq!(app.selected_id(), Some(newer));
+        app.handle_event(key(KeyCode::Char('d'))).unwrap();
+        app.handle_event(key(KeyCode::Esc)).unwrap();
+        assert!(db::get_post(newer).unwrap().is_some());
+
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        app.handle_event(key(KeyCode::Char('D'))).unwrap();
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        assert!(db::get_post(newer).unwrap().is_none());
+        assert!(app.detail.is_none());
+        assert_eq!(app.selected_id(), Some(older));
+
+        app.handle_event(key(KeyCode::Char('d'))).unwrap();
+        app.handle_event(key(KeyCode::Enter)).unwrap();
+        assert!(db::get_post(older).unwrap().is_none());
+        assert_eq!(app.selected_id(), None);
     }
 
     #[test]

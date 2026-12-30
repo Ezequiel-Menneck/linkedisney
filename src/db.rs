@@ -923,6 +923,14 @@ fn finish_publish_recovery(
 /// o LinkedIn pode já tê-los publicado e o registro local é a única forma de
 /// reconciliar a tentativa.
 pub fn delete_post(id: i64) -> Result<()> {
+    delete_post_with_status(id, None)
+}
+
+pub fn delete_draft(id: i64) -> Result<()> {
+    delete_post_with_status(id, Some(PostStatus::Draft))
+}
+
+fn delete_post_with_status(id: i64, required: Option<PostStatus>) -> Result<()> {
     let mut conn = connect()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let status = match tx.query_row("SELECT status FROM posts WHERE id = ?1", [id], |r| {
@@ -939,6 +947,12 @@ pub fn delete_post(id: i64) -> Result<()> {
         PostStatus::parse(&status) != Some(PostStatus::Publishing),
         "post #{id} está sendo publicado e não pode ser excluído"
     );
+    if let Some(required) = required {
+        ensure!(
+            PostStatus::parse(&status) == Some(required),
+            "post #{id} já mudou de status; atualize a lista antes de excluir"
+        );
+    }
     let changed = tx.execute("DELETE FROM posts WHERE id = ?1", [id])?;
     ensure!(changed > 0, "post #{id} não encontrado");
     tx.commit()?;

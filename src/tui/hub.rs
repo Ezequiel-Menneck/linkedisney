@@ -18,6 +18,8 @@ pub struct HubApp {
     counts: (usize, usize, usize),
     workspace: String,
     help: bool,
+    delete_confirmation: Option<i64>,
+    toast: super::ToastState,
 }
 
 impl HubApp {
@@ -38,12 +40,15 @@ impl HubApp {
             counts: (0, 0, 0),
             workspace: workspace.to_owned(),
             help: false,
+            delete_confirmation: None,
+            toast: None,
         };
         app.refresh()?;
         Ok(app)
     }
 
     fn refresh(&mut self) -> Result<()> {
+        let previous = self.list.selected().unwrap_or(0);
         let selected = self.selected().map(|post| post.id);
         self.drafts = db::recent_drafts()?;
         self.next = db::next_scheduled_post(Utc::now())?;
@@ -52,13 +57,32 @@ impl HubApp {
             self.drafts
                 .iter()
                 .position(|post| Some(post.id) == selected)
-                .or_else(|| (!self.drafts.is_empty()).then_some(0)),
+                .or_else(|| (!self.drafts.is_empty()).then(|| previous.min(self.drafts.len() - 1))),
         );
         Ok(())
     }
 
     fn selected(&self) -> Option<&Post> {
         self.list.selected().and_then(|i| self.drafts.get(i))
+    }
+
+    fn handle_delete(&mut self, key: KeyCode) -> Result<bool> {
+        if let Some(id) = self.delete_confirmation.take() {
+            if key == KeyCode::Enter {
+                let message = match db::delete_draft(id) {
+                    Ok(()) => format!("Rascunho #{id} excluído"),
+                    Err(error) => error.to_string(),
+                };
+                super::toast_set(&mut self.toast, message);
+                self.refresh()?;
+            }
+            return Ok(true);
+        }
+        if matches!(key, KeyCode::Char('d' | 'D')) {
+            self.delete_confirmation = self.selected().map(|post| post.id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -75,6 +99,7 @@ impl HubApp {
                 self.refresh()?;
                 refreshed = std::time::Instant::now();
             }
+            super::toast_active(&mut self.toast);
             term.draw(|f| self.render(f))?;
             let Some(Event::Key(k)) = super::poll_key(std::time::Duration::from_secs(1))? else {
                 continue;
@@ -87,6 +112,9 @@ impl HubApp {
             }
             if self.help {
                 self.help = false;
+                continue;
+            }
+            if self.handle_delete(k.code)? {
                 continue;
             }
             let flow = match k.code {
@@ -234,9 +262,13 @@ impl HubApp {
         let help = if self.help {
             "2  Gerenciar rascunhos    3  Conferir agendamentos e envios\n4  Ver publicados    5  Configurar perfil e conexões\nEsc  Voltar de uma tela    Q  Sair de Hoje\nQualquer tecla fecha a ajuda"
         } else {
-            "↑↓ selecionar   Enter continuar   N novo post   ? atalhos"
+            "↑↓ selecionar   Enter continuar   N novo post   D excluir   ? atalhos"
         };
         f.render_widget(Paragraph::new(help).wrap(Wrap { trim: true }), footer);
+        super::toast_render(&self.toast, f);
+        if let Some(id) = self.delete_confirmation {
+            super::render_confirmation(f, &super::draft_delete_prompt(id));
+        }
     }
 }
 
@@ -254,6 +286,33 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn home_deletes_only_the_confirmed_draft_and_refreshes() {
+        let _db = db::test_support::TestDb::new("home_delete_draft");
+        let older = db::insert_post("Rascunho anterior").unwrap();
+        let newer = db::insert_post("Rascunho recente").unwrap();
+        let mut app = HubApp::new().unwrap();
+
+        app.handle_delete(KeyCode::Char('d')).unwrap();
+        assert!(screen(&mut app, 90).contains(&format!("Excluir rascunho #{newer}")));
+        app.handle_delete(KeyCode::Esc).unwrap();
+        assert_eq!(app.counts.0, 2);
+        assert!(db::get_post(newer).unwrap().is_some());
+
+        app.handle_delete(KeyCode::Char('D')).unwrap();
+        db::schedule_post(newer, Utc::now() + chrono::Duration::hours(1)).unwrap();
+        app.refresh().unwrap();
+        app.handle_delete(KeyCode::Enter).unwrap();
+        assert!(db::get_post(newer).unwrap().is_some());
+        assert_eq!(app.selected().unwrap().id, older);
+
+        app.handle_delete(KeyCode::Char('d')).unwrap();
+        app.handle_delete(KeyCode::Enter).unwrap();
+        assert!(db::get_post(older).unwrap().is_none());
+        assert_eq!(app.counts.0, 0);
+        assert!(app.selected().is_none());
     }
 
     #[test]

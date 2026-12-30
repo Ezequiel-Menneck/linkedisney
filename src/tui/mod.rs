@@ -15,7 +15,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use tokio::sync::mpsc;
 
@@ -65,6 +65,37 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
         width: w.min(area.width),
         height: h.min(area.height),
     }
+}
+
+pub(super) fn modal_rect(area: Rect, lines: &[&str], max_width: u16) -> Rect {
+    let width = area.width.min(max_width);
+    let content_width = width.saturating_sub(2).max(1) as usize;
+    let wrapped_rows = lines
+        .iter()
+        .flat_map(|line| line.split('\n'))
+        .map(|line| modal_line_rows(line, content_width))
+        .sum::<usize>();
+    let height = ((wrapped_rows + 2).min(area.height as usize)) as u16;
+    centered(area, width, height)
+}
+
+pub(super) fn modal_line_rows(line: &str, width: usize) -> usize {
+    line.chars().count().max(1).div_ceil(width.max(1))
+}
+
+pub(super) fn draft_delete_prompt(id: i64) -> String {
+    format!("Excluir rascunho #{id} definitivamente? Enter confirma · Esc cancela")
+}
+
+pub(super) fn render_confirmation(f: &mut ratatui::Frame, message: &str) {
+    let rect = modal_rect(f.area(), &[message], 64);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().fg(FOCUS));
+    let inner = block.inner(rect);
+    f.render_widget(Clear, rect);
+    f.render_widget(block, rect);
+    f.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), inner);
 }
 
 pub fn help_line(pairs: &[(&str, &str)]) -> String {
